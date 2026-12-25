@@ -3322,7 +3322,7 @@ function computeAcpCacheHit(usage) {
 
 // src/shared/version.ts
 var AGY_PLUGIN_VERSION = "0.0.8" ? "0.0.8" : "0.0.0-dev";
-var PLUGIN_COMMIT = true ? "27c70fb".trim() : "";
+var PLUGIN_COMMIT = true ? "14884eb".trim() : "";
 
 // src/shared/ui/preset-reader.ts
 var ST_DUMMY_CHARACTER_ID2 = 100001;
@@ -22464,10 +22464,12 @@ function createTtConsoleClient(options) {
     return host.getActiveAuth() === a && host.getActiveNodeId() === a.nodeId;
   }
   let mutationSeq = 0, statusSeq = 0, quotaSeq = 0;
+  let quotaInFlight = null;
   function beginAccountRequest(a) {
     const seq = ++mutationSeq;
     statusSeq++;
     quotaSeq++;
+    quotaInFlight = null;
     return () => seq === mutationSeq && isCurrent(a);
   }
   function applyEvidence(res, login = false, mutation = false) {
@@ -22475,6 +22477,7 @@ function createTtConsoleClient(options) {
     if (merged.reset || mutation) {
       statusSeq++;
       quotaSeq++;
+      quotaInFlight = null;
     } else if (merged.authenticated || merged.quota?.available && !merged.quota.error) {
       statusSeq++;
     }
@@ -23366,27 +23369,40 @@ function createTtConsoleClient(options) {
           quota: { ...EMPTY_QUOTA2, error: "\u5F53\u524D\u672A\u8FDE\u63A5\u53EF\u7528\u8282\u70B9\u3002" }
         };
       }
-      const seq = ++quotaSeq;
       const epoch = host.getAccountEpoch?.();
-      const stale = { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA2 };
-      try {
-        const res = await activeAuth.client.refreshQuota(host.getSignal());
-        if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
-        if (!res.ok) return { ...res, activeNodeId: activeAuth.nodeId };
-        const merged = applyEvidence(res);
-        return { ...merged, activeNodeId: activeAuth.nodeId };
-      } catch (error) {
-        if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
-        return {
-          ok: false,
-          refreshed: false,
-          cooldown: false,
-          quota: {
-            ...EMPTY_QUOTA2,
-            error: describeClientError(error, "\u5237\u65B0\u5B98\u65B9\u989D\u5EA6\u5931\u8D25\u3002")
-          }
-        };
+      if (quotaInFlight && quotaInFlight.auth === activeAuth && quotaInFlight.epoch === epoch) {
+        return quotaInFlight.promise;
       }
+      host.onQuotaRefreshAttempt?.(activeAuth.nodeId);
+      const seq = ++quotaSeq;
+      const stale = { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA2 };
+      const task = (async () => {
+        try {
+          const res = await activeAuth.client.refreshQuota(host.getSignal());
+          if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
+          if (!res.ok) return { ...res, activeNodeId: activeAuth.nodeId };
+          const merged = applyEvidence(res);
+          return { ...merged, activeNodeId: activeAuth.nodeId };
+        } catch (error) {
+          if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
+          return {
+            ok: false,
+            refreshed: false,
+            cooldown: false,
+            quota: {
+              ...EMPTY_QUOTA2,
+              error: describeClientError(error, "\u5237\u65B0\u5B98\u65B9\u989D\u5EA6\u5931\u8D25\u3002")
+            }
+          };
+        }
+      })();
+      const entry = { auth: activeAuth, epoch, promise: task };
+      quotaInFlight = entry;
+      const settle = () => {
+        if (quotaInFlight === entry) quotaInFlight = null;
+      };
+      task.then(settle, settle);
+      return task;
     },
     /* ---------------------------------------------------------------- *
      * Diagnostic Logs (/tt/ui/logs*)
@@ -23571,6 +23587,9 @@ var ONLINE_HEALTH_POLL_LOOPBACK_MS = 1e3;
 var FOCUS_LOOPBACK_PROBE_COOLDOWN_MS = 500;
 var HOST_ONLINE_RECOVERY_COOLDOWN_MS = 3e3;
 var HOST_ONLINE_RECOVERY_RETRY_DELAY_MS = 2e3;
+var TT_QUOTA_AUTO_COOLDOWN_MS = 15 * 60 * 1e3;
+var QUOTA_AUTO_COOLDOWN_STORAGE_KEY = "agy-tavern-bridge-tt:quota-auto-cooldown";
+var QUOTA_AUTO_COOLDOWN_MAX_NODES = 64;
 var ROUTE_INPUT_DEBOUNCE_IDS = /* @__PURE__ */ new Set([
   "custom_api_url_text",
   "custom_model_id",
@@ -23808,6 +23827,8 @@ async function start(options, win, doc, release) {
   let unknownAuthRetryTimer;
   let unknownAuthRetries = 0;
   let quotaRefreshing = false, quotaSeq = 0;
+  const quotaAutoAttemptByNode = /* @__PURE__ */ new Map();
+  let quotaAutoAttemptLoaded = false;
   let restoreConsoleTabOnInspectorClose = null;
   const toolPromptSyncState = createToolPromptMacroSyncState();
   const cleanup = [];
@@ -24007,8 +24028,82 @@ async function start(options, win, doc, release) {
     unknownAuthRetries = 0;
     clearUnknownAuthRetryTimer();
   }
+  function ensureQuotaAutoAttemptsLoaded() {
+    if (quotaAutoAttemptLoaded) return;
+    quotaAutoAttemptLoaded = true;
+    try {
+      const raw = storage?.getItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.v !== 1 || !parsed.nodes || typeof parsed.nodes !== "object" || Array.isArray(parsed.nodes)) {
+        return;
+      }
+      for (const [nodeId, value] of Object.entries(parsed.nodes)) {
+        if (typeof nodeId === "string" && nodeId.trim() && typeof value === "number" && Number.isFinite(value) && value > 0) {
+          quotaAutoAttemptByNode.set(nodeId, Math.trunc(value));
+        }
+      }
+    } catch {
+    }
+  }
+  function persistQuotaAutoAttempts() {
+    if (!storage) return;
+    try {
+      const ts = now();
+      const entries = [];
+      for (const [nodeId, at] of quotaAutoAttemptByNode.entries()) {
+        if (!Number.isFinite(at) || at <= 0) {
+          quotaAutoAttemptByNode.delete(nodeId);
+          continue;
+        }
+        const elapsed = ts - at;
+        if (Number.isFinite(elapsed) && elapsed >= TT_QUOTA_AUTO_COOLDOWN_MS) {
+          quotaAutoAttemptByNode.delete(nodeId);
+          continue;
+        }
+        entries.push([nodeId, at]);
+      }
+      if (entries.length === 0) {
+        storage.removeItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
+        return;
+      }
+      entries.sort((a, b) => b[1] - a[1]);
+      const kept = entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES);
+      const nodes = {};
+      for (const [nodeId, at] of kept) nodes[nodeId] = at;
+      storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
+    } catch {
+    }
+  }
+  function readQuotaAutoAttemptAt(nodeId) {
+    if (!nodeId) return 0;
+    ensureQuotaAutoAttemptsLoaded();
+    return quotaAutoAttemptByNode.get(nodeId) ?? 0;
+  }
+  function recordQuotaAutoAttempt(nodeId, ts = now()) {
+    if (!nodeId || !Number.isFinite(ts) || ts <= 0) return;
+    ensureQuotaAutoAttemptsLoaded();
+    quotaAutoAttemptByNode.set(nodeId, Math.trunc(ts));
+    persistQuotaAutoAttempts();
+  }
+  function clearQuotaAutoCooldown(nodeId) {
+    if (!nodeId) return;
+    ensureQuotaAutoAttemptsLoaded();
+    if (!quotaAutoAttemptByNode.delete(nodeId)) return;
+    persistQuotaAutoAttempts();
+  }
+  function isQuotaAutoRefreshInCooldown(nodeId) {
+    const lastAttemptAt = readQuotaAutoAttemptAt(nodeId);
+    if (lastAttemptAt <= 0) return false;
+    const elapsed = now() - lastAttemptAt;
+    return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < TT_QUOTA_AUTO_COOLDOWN_MS;
+  }
   function applyAccount(patch) {
     if (patch.reset) {
+      if (!patch.quota?.available || Boolean(patch.quota.error)) {
+        const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
+        if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
+      }
       advanceAccountEpoch();
       if (!patch.authenticated && patch.authState === "unauthenticated") {
         modelSeq++;
@@ -25811,6 +25906,7 @@ async function start(options, win, doc, release) {
       consoleModal?.invalidatePromptLayers();
       delete view.nodeTests[nodeId];
       delete view.nodeTestPending[nodeId];
+      clearQuotaAutoCooldown(nodeId);
       usageSync.cancelDelayedRetry(nodeId);
       if (!result2.activeNodeId) {
         clearRuntimeAuth();
@@ -26102,7 +26198,14 @@ async function start(options, win, doc, release) {
     if (!a || view.route !== "bridge" || view.offline || view.credentialState !== "valid" || view.health?.capabilities?.ttConsole !== true || !allowsRemoteWebLogin(a.endpoint)) {
       return;
     }
-    if (!force && cachedQuota?.available && !cachedQuota.error) return;
+    if (!force) {
+      if (isQuotaAutoRefreshInCooldown(a.nodeId)) return;
+      if (readQuotaAutoAttemptAt(a.nodeId) === 0 && cachedQuota?.available && !cachedQuota.error) {
+        recordQuotaAutoAttempt(a.nodeId);
+        return;
+      }
+    }
+    recordQuotaAutoAttempt(a.nodeId);
     const request = ++quotaSeq;
     quotaRefreshing = true;
     statusBar.setQuotaState(cachedQuota, { loading: true, selectedModel: view.selectedModel });
@@ -26189,6 +26292,7 @@ async function start(options, win, doc, release) {
       view.loading = false;
       view.busy = false;
       view.health = void 0;
+      clearQuotaAutoCooldown(currentAuth.nodeId);
       resetNodeRuntimeCaches();
       invalidateTurnGate();
     }
@@ -26257,6 +26361,9 @@ async function start(options, win, doc, release) {
       onAccountOrQuotaUpdated: (patch) => {
         applyAccount(patch);
         render();
+      },
+      onQuotaRefreshAttempt: (nodeId) => {
+        recordQuotaAutoAttempt(nodeId);
       },
       onPreferencesApplied: () => {
         render();
