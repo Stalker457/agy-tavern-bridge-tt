@@ -3294,6 +3294,21 @@ function normalizeAcpLogsClearResponse(value) {
     debugEnabled: raw.debugEnabled === true
   };
 }
+function normalizeAcpTurnErrorEvent(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { ts: 0, errorCode: "", message: "", explanation: "", httpStatus: 0 };
+  }
+  const raw = value;
+  const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
+  return {
+    ts: safeNonNegativeInt(raw.ts),
+    errorCode: typeof raw.errorCode === "string" ? raw.errorCode.trim() : "",
+    message: typeof raw.message === "string" ? raw.message.trim() : "",
+    explanation: typeof raw.explanation === "string" ? raw.explanation.trim() : "",
+    httpStatus: safeNonNegativeInt(raw.httpStatus),
+    ...modelId ? { modelId } : {}
+  };
+}
 function formatQuotaCooldownHint(seconds, fallbackSec = 30) {
   const raw = Number(seconds);
   const fb = Number.isFinite(fallbackSec) && fallbackSec > 0 ? Math.max(1, Math.trunc(fallbackSec)) : 30;
@@ -3333,7 +3348,7 @@ function computeAcpCacheHit(usage) {
 
 // src/shared/version.ts
 var AGY_PLUGIN_VERSION = "0.0.8" ? "0.0.8" : "0.0.0-dev";
-var PLUGIN_COMMIT = true ? "cb9324c".trim() : "";
+var PLUGIN_COMMIT = true ? "30bf85e".trim() : "";
 
 // src/shared/ui/preset-reader.ts
 var ST_DUMMY_CHARACTER_ID2 = 100001;
@@ -17728,6 +17743,271 @@ function createPromptInspectorModal(options = {}) {
   };
 }
 
+// src/shared/ui/turn-error-alert-modal.ts
+var TURN_ERROR_ALERT_MODAL_ID = "agy-turn-error-alert-modal";
+function isRateOrModeration429(event) {
+  if (event.httpStatus === 429) return true;
+  const upper = String(event.errorCode ?? "").trim().toUpperCase();
+  return upper.includes("429") || upper.includes("RESOURCE_EXHAUSTED") || upper.includes("QUOTA_EXHAUSTED") || upper.includes("RATE_LIMIT");
+}
+function isContentSafetyError(event) {
+  const upper = String(event.errorCode ?? "").trim().toUpperCase();
+  return upper.includes("SAFETY") || upper.includes("RECITATION");
+}
+function shouldShowPersistentTurnErrorModal(event) {
+  return isRateOrModeration429(event) || isContentSafetyError(event);
+}
+function buildTurnErrorAlertCopy(event) {
+  const code = String(event.errorCode ?? "").trim() || "429 RESOURCE_EXHAUSTED";
+  if (isContentSafetyError(event)) {
+    return {
+      kind: "content_safety",
+      badge: "\u5185\u5BB9\u5B89\u5168\u62E6\u622A",
+      title: "\u672C\u8F6E\u751F\u6210\u5DF2\u88AB\u4E0A\u6E38\u5185\u5BB9\u5B89\u5168\u5BA1\u67E5\u62E6\u622A",
+      happened: "\u4E0A\u6E38\u8FD4\u56DE\u5185\u5BB9\u5B89\u5168\u6216\u5F15\u7528\u5BA1\u67E5\u62E6\u622A\uFF08" + code + "\uFF09\uFF0C\u672C\u8F6E\u751F\u6210\u5DF2\u4E2D\u6B62\u3002",
+      reasons: [
+        {
+          lead: "\u89E6\u53D1\u4E0A\u6E38\u5B89\u5168\u5BA1\u67E5\u7B56\u7565\uFF1A",
+          body: "\u672C\u8F6E\u7528\u6237\u8F93\u5165\u3001\u89D2\u8272\u5361\u8BBE\u5B9A\u3001\u4E16\u754C\u4E66\u6761\u76EE\u6216\u9884\u8BBE\u89C4\u5219\u4E2D\u5305\u542B\u547D\u4E2D\u4E0A\u6E38\u5B89\u5168\u5BA1\u67E5\u7684\u8868\u8FBE\u3002"
+        }
+      ],
+      actions: [
+        {
+          lead: "\u8C03\u6574\u89E6\u53D1\u5185\u5BB9\uFF1A",
+          body: "\u6392\u67E5\u5E76\u6E29\u548C\u6539\u5199\u672C\u8F6E\u8F93\u5165\u6216\u6700\u8FD1\u65B0\u589E\u7684\u8BBE\u5B9A/\u9884\u8BBE\u8BCD\u53E5\u540E\u91CD\u65B0\u53D1\u9001\u3002"
+        },
+        {
+          lead: "\u67E5\u770B\u5B8C\u6574\u8BB0\u5F55\uFF1A",
+          body: "\u53EF\u524D\u5F80\u63A7\u5236\u53F0\u300C\u8BCA\u65AD\u65E5\u5FD7\u300D\u6838\u5BF9\u5177\u4F53\u9519\u8BEF\u7801\u4E0E\u65F6\u95F4\u6233\u3002"
+        }
+      ]
+    };
+  }
+  return {
+    kind: "rate_or_moderation_429",
+    badge: "429 \u62E6\u622A / \u9650\u6D41\u63D0\u9192",
+    title: "\u672C\u8F6E\u751F\u6210\u5931\u8D25\uFF1A\u4E0A\u6E38\u8FD4\u56DE 429",
+    happened: "\u4E0A\u6E38\u8FD4\u56DE " + code + "\uFF0C\u672C\u6B21\u751F\u6210\u5DF2\u4E2D\u6B62\u3002\u4EC5\u51ED\u9519\u8BEF\u7801\u65E0\u6CD5\u786E\u5B9A\u5177\u4F53\u539F\u56E0\u3002",
+    reasons: [
+      {
+        lead: "\u53EF\u80FD\u89E6\u53D1\u4E0A\u6E38\u5185\u5BB9\u5916\u5BA1\u6216\u98CE\u63A7\u8DEF\u7531\uFF1A",
+        body: "\u5373\u4F7F\u8D26\u53F7\u4ECD\u6709\u5269\u4F59\u989D\u5EA6\uFF0C\u672C\u8F6E\u8F93\u5165\u3001\u9884\u8BBE\u3001\u4E16\u754C\u4E66\u6216\u5BF9\u8BDD\u5185\u5BB9\u4E5F\u53EF\u80FD\u89E6\u53D1\u5BA1\u67E5\u3002"
+      },
+      {
+        lead: "\u53EF\u80FD\u662F\u989D\u5EA6\u8017\u5C3D\u6216\u77ED\u65F6\u9650\u6D41\uFF1A",
+        body: "\u5F53\u524D\u6A21\u578B\u6C60\u7684 5 \u5C0F\u65F6\u6216\u6BCF\u5468\u989D\u5EA6\u53EF\u80FD\u5DF2\u7528\u5C3D\uFF0C\u77ED\u65F6\u95F4\u5185\u8BF7\u6C42\u8FC7\u4E8E\u5BC6\u96C6\u4E5F\u53EF\u80FD\u89E6\u53D1\u9650\u6D41\u3002"
+      }
+    ],
+    actions: [
+      {
+        lead: "\u5148\u6838\u5BF9\u5269\u4F59\u989D\u5EA6\uFF1A",
+        body: "\u53EF\u5728\u72B6\u6001\u680F\u76F4\u63A5\u67E5\u770B\u5F53\u524D\u6A21\u578B\u6C60\u5269\u4F59\u989D\u5EA6\uFF0C\u6216\u70B9\u51FB\u300C\u6253\u5F00\u7528\u91CF\u7EDF\u8BA1\u300D\u67E5\u770B\u8BE6\u60C5\u3002"
+      },
+      {
+        lead: "\u82E5\u4ECD\u6709\u5269\u4F59\u989D\u5EA6\uFF1A",
+        body: "\u53EF\u7A0D\u540E\u91CD\u8BD5\u3002\u82E5\u95EE\u9898\u6301\u7EED\uFF0C\u53EF\u68C0\u67E5\u5E76\u7CBE\u7B80\u672C\u8F6E\u8F93\u5165\u3001\u9884\u8BBE\u89C4\u5219\u3001\u89D2\u8272\u5361\u6216\u4E16\u754C\u4E66\u4E2D\u6700\u8FD1\u65B0\u589E\u7684\u5185\u5BB9\u3002"
+      },
+      {
+        lead: "\u82E5\u989D\u5EA6\u5DF2\u8017\u5C3D\u6216\u9047\u77ED\u65F6\u9650\u6D41\uFF1A",
+        body: "\u8BF7\u5207\u6362\u5176\u4ED6\u6A21\u578B\u6C60\u3001\u7B49\u5F85\u989D\u5EA6\u5237\u65B0\uFF0C\u6216\u5728\u63A7\u5236\u53F0\u5207\u6362\u5176\u4ED6\u53EF\u7528\u8D26\u53F7\u3002"
+      }
+    ]
+  };
+}
+function formatClockTime2(ts) {
+  const value = Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+  const date = new Date(value);
+  const pad = (n) => n < 10 ? "0" + String(n) : String(n);
+  return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+}
+function createEl(doc, tag, className, text) {
+  const node = doc.createElement(tag);
+  if (className) node.className = className;
+  if (text !== void 0) node.textContent = text;
+  return node;
+}
+function createTurnErrorAlertModal(options = {}) {
+  const doc = options.doc ?? globalThis.document;
+  let disposed = false;
+  let open = false;
+  let previousFocus = null;
+  const backdrop = createEl(doc, "div", "agy-turn-alert-backdrop agy-hidden");
+  backdrop.id = TURN_ERROR_ALERT_MODAL_ID;
+  backdrop.dataset.open = "false";
+  backdrop.setAttribute("role", "alertdialog");
+  backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("aria-labelledby", TURN_ERROR_ALERT_MODAL_ID + "-title");
+  const card = createEl(doc, "div", "agy-turn-alert-card");
+  const header = createEl(doc, "div", "agy-turn-alert-header");
+  const headerMain = createEl(doc, "div", "agy-turn-alert-header-main");
+  const badgeEl = createEl(doc, "span", "agy-turn-alert-badge");
+  const titleEl = createEl(doc, "h3", "agy-turn-alert-title");
+  titleEl.id = TURN_ERROR_ALERT_MODAL_ID + "-title";
+  headerMain.append(badgeEl, titleEl);
+  const closeIconBtn = createEl(doc, "button", "agy-turn-alert-close", "\xD7");
+  closeIconBtn.type = "button";
+  closeIconBtn.setAttribute("aria-label", "\u5173\u95ED\u5F39\u7A97");
+  header.append(headerMain, closeIconBtn);
+  const metaRow = createEl(doc, "div", "agy-turn-alert-meta");
+  const body = createEl(doc, "div", "agy-turn-alert-body");
+  const footer = createEl(doc, "div", "agy-turn-alert-footer");
+  const actionsRow = createEl(doc, "div", "agy-turn-alert-actions");
+  const usageBtn = createEl(doc, "button", "agy-turn-alert-btn", "\u6253\u5F00\u7528\u91CF\u7EDF\u8BA1");
+  usageBtn.type = "button";
+  const logsBtn = createEl(doc, "button", "agy-turn-alert-btn", "\u67E5\u770B\u8BCA\u65AD\u65E5\u5FD7");
+  logsBtn.type = "button";
+  const ackBtn = createEl(
+    doc,
+    "button",
+    "agy-turn-alert-btn agy-turn-alert-btn-primary",
+    "\u6211\u77E5\u9053\u4E86"
+  );
+  ackBtn.type = "button";
+  if (options.onOpenUsage) actionsRow.append(usageBtn);
+  if (options.onOpenLogs) actionsRow.append(logsBtn);
+  actionsRow.append(ackBtn);
+  footer.append(actionsRow);
+  card.append(header, metaRow, body, footer);
+  backdrop.append(card);
+  const clearChildren = (node) => {
+    if (typeof node.replaceChildren === "function") {
+      node.replaceChildren();
+      return;
+    }
+    node.textContent = "";
+  };
+  const renderSection = (heading, items, ordered = false) => {
+    const section = createEl(doc, "section", "agy-turn-alert-section");
+    const h = createEl(doc, "div", "agy-turn-alert-section-title", heading);
+    section.append(h);
+    if (items.length === 1 && typeof items[0] === "string") {
+      section.append(createEl(doc, "p", "agy-turn-alert-paragraph", items[0]));
+    } else {
+      const list = createEl(doc, ordered ? "ol" : "ul", "agy-turn-alert-list");
+      for (const item of items) {
+        const li = createEl(doc, "li", "agy-turn-alert-list-item");
+        if (typeof item === "string") {
+          li.textContent = item;
+        } else {
+          const strong = createEl(doc, "strong", "agy-turn-alert-lead", item.lead);
+          const span = createEl(doc, "span", void 0, item.body);
+          li.append(strong, span);
+        }
+        list.append(li);
+      }
+      section.append(list);
+    }
+    return section;
+  };
+  const close = () => {
+    doc.removeEventListener("keydown", onKeyDown, true);
+    open = false;
+    backdrop.dataset.open = "false";
+    backdrop.classList.add("agy-hidden");
+    const target = previousFocus;
+    previousFocus = null;
+    if (target && target.isConnected !== false) target.focus?.();
+  };
+  const onKeyDown = (event) => {
+    if (!open) return;
+    if (event.key === "Escape") {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      close();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    event.preventDefault?.();
+    const buttons = Array.from(card.querySelectorAll("button")).filter((button) => {
+      if (button.disabled || button.hidden || button.isConnected === false) return false;
+      const style = doc.defaultView?.getComputedStyle(button);
+      return style?.display !== "none" && style?.visibility !== "hidden";
+    });
+    if (!buttons.length) return;
+    const index = buttons.findIndex((button) => button === doc.activeElement);
+    const next = event.shiftKey ? index <= 0 ? buttons.length - 1 : index - 1 : (index + 1) % buttons.length;
+    buttons[next]?.focus?.();
+  };
+  const show = (event) => {
+    if (disposed) return;
+    if (!open) {
+      doc.addEventListener("keydown", onKeyDown, true);
+      const active2 = doc.activeElement;
+      const ElementType = doc.defaultView?.HTMLElement;
+      if (active2 && (!ElementType || active2 instanceof ElementType) && "focus" in active2 && typeof active2.focus === "function" && !backdrop.contains?.(active2)) {
+        previousFocus = active2;
+      }
+    }
+    const copy = buildTurnErrorAlertCopy(event);
+    backdrop.dataset.kind = copy.kind;
+    badgeEl.textContent = copy.badge;
+    titleEl.textContent = copy.title;
+    clearChildren(metaRow);
+    const codeChip = createEl(
+      doc,
+      "span",
+      "agy-turn-alert-chip is-code",
+      "\u9519\u8BEF\u7801\uFF1A" + (String(event.errorCode ?? "").trim() || "\u672A\u77E5")
+    );
+    metaRow.append(codeChip);
+    const model = String(event.modelId ?? "").trim();
+    if (model) {
+      metaRow.append(createEl(doc, "span", "agy-turn-alert-chip", "\u6A21\u578B\uFF1A" + model));
+    }
+    metaRow.append(
+      createEl(doc, "span", "agy-turn-alert-chip", "\u65F6\u95F4\uFF1A" + formatClockTime2(event.ts))
+    );
+    clearChildren(body);
+    body.append(
+      renderSection("\u4E00\u3001\u521A\u624D\u53D1\u751F\u4E86\u4EC0\u4E48", [copy.happened]),
+      renderSection("\u4E8C\u3001\u4E3A\u4EC0\u4E48\u4F1A\u53D1\u751F", copy.reasons),
+      renderSection("\u4E09\u3001\u63A5\u4E0B\u6765\u600E\u4E48\u505A", copy.actions, true)
+    );
+    open = true;
+    backdrop.dataset.open = "true";
+    backdrop.classList.remove("agy-hidden");
+    ackBtn.focus?.();
+  };
+  const onCloseClick = () => close();
+  const onUsageClick = () => {
+    close();
+    try {
+      options.onOpenUsage?.();
+    } catch {
+    }
+  };
+  const onLogsClick = () => {
+    close();
+    try {
+      options.onOpenLogs?.();
+    } catch {
+    }
+  };
+  closeIconBtn.addEventListener("click", onCloseClick);
+  ackBtn.addEventListener("click", onCloseClick);
+  usageBtn.addEventListener("click", onUsageClick);
+  logsBtn.addEventListener("click", onLogsClick);
+  return {
+    root: backdrop,
+    show,
+    close,
+    isOpen: () => open,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      close();
+      closeIconBtn.removeEventListener("click", onCloseClick);
+      ackBtn.removeEventListener("click", onCloseClick);
+      usageBtn.removeEventListener("click", onUsageClick);
+      logsBtn.removeEventListener("click", onLogsClick);
+      try {
+        backdrop.remove();
+      } catch {
+      }
+    }
+  };
+}
+
 // src/shared/ui/tool-prompt-sync.ts
 function hashToolPromptExpandedContent(content) {
   const text = typeof content === "string" ? content : "";
@@ -21232,7 +21512,7 @@ function mountExternalPanel(doc, actions) {
   let lastView = null;
   let mounting = false;
   const cleanup = [];
-  function createEl(tag, parent, cls = "", text) {
+  function createEl2(tag, parent, cls = "", text) {
     const el = doc.createElement(tag);
     if (cls) el.className = cls;
     if (text !== void 0) el.textContent = text;
@@ -21245,7 +21525,7 @@ function mountExternalPanel(doc, actions) {
     cleanup.push(() => el.removeEventListener(name, listener));
   }
   function createBtn(parent, text, onClick) {
-    const btn = createEl("button", parent, "agy-tt-btn", text);
+    const btn = createEl2("button", parent, "agy-tt-btn", text);
     btn.type = "button";
     listen(btn, "click", () => {
       if (disposed || btn.disabled) return;
@@ -21276,18 +21556,18 @@ function mountExternalPanel(doc, actions) {
     if (v.authorized && v.owned) return { text: "ACP \u6A21\u5F0F", connected: true, external: false };
     return { text: "\u672A\u8FDE\u63A5", connected: false, external: false };
   }
-  const menu = createEl("div", null, "agy-tt-extension");
+  const menu = createEl2("div", null, "agy-tt-extension");
   menu.id = "agy-tt-ext-menu-root";
-  const drawer = createEl("div", menu, "inline-drawer");
-  const header = createEl("div", drawer, "inline-drawer-toggle inline-drawer-header");
-  createEl("b", header, "", "AGY Tavern Bridge (TauriTavern)");
-  createEl("div", header, "inline-drawer-icon fa-solid fa-circle-chevron-down down");
-  const body = createEl("div", createEl("div", drawer, "inline-drawer-content"), "agy-tt-stack");
-  const infoRow = createEl("div", body, "agy-tt-actions");
-  const menuBadge = createEl("span", infoRow, "agy-tt-badge", "\u5F85\u6DFB\u52A0\u8282\u70B9");
-  const menuVersion = createEl("span", infoRow, "agy-tt-muted", "v" + AGY_PLUGIN_VERSION);
-  const menuNode = createEl("div", body, "agy-tt-muted", "\u5F53\u524D\u8282\u70B9\uFF1A\u672A\u542F\u7528");
-  const controls = createEl("div", body, "agy-tt-actions");
+  const drawer = createEl2("div", menu, "inline-drawer");
+  const header = createEl2("div", drawer, "inline-drawer-toggle inline-drawer-header");
+  createEl2("b", header, "", "AGY Tavern Bridge (TauriTavern)");
+  createEl2("div", header, "inline-drawer-icon fa-solid fa-circle-chevron-down down");
+  const body = createEl2("div", createEl2("div", drawer, "inline-drawer-content"), "agy-tt-stack");
+  const infoRow = createEl2("div", body, "agy-tt-actions");
+  const menuBadge = createEl2("span", infoRow, "agy-tt-badge", "\u5F85\u6DFB\u52A0\u8282\u70B9");
+  const menuVersion = createEl2("span", infoRow, "agy-tt-muted", "v" + AGY_PLUGIN_VERSION);
+  const menuNode = createEl2("div", body, "agy-tt-muted", "\u5F53\u524D\u8282\u70B9\uFF1A\u672A\u542F\u7528");
+  const controls = createEl2("div", body, "agy-tt-actions");
   const openConsoleBtn = createBtn(controls, "\u6253\u5F00\u63A7\u5236\u53F0", () => actions.openConsole());
   openConsoleBtn.dataset.agyTtAction = "open-console";
   const toggleBarBtn = createBtn(controls, "\u6536\u8D77\u72B6\u6001\u680F", () => {
@@ -21301,11 +21581,11 @@ function mountExternalPanel(doc, actions) {
   });
   reattachBtn.dataset.agyTtAction = "reattach-acp";
   reattachBtn.hidden = true;
-  const menuNotice = createEl("div", body, "agy-tt-notice");
+  const menuNotice = createEl2("div", body, "agy-tt-notice");
   menuNotice.setAttribute("role", "status");
-  const drawerRecovery = createEl("div", body, "agy-tt-recovery");
+  const drawerRecovery = createEl2("div", body, "agy-tt-recovery");
   drawerRecovery.hidden = true;
-  const drawerReason = createEl("div", drawerRecovery);
+  const drawerReason = createEl2("div", drawerRecovery);
   const drawerRetry = createBtn(drawerRecovery, "\u4E00\u952E\u91CD\u8BD5\u6062\u590D", () => actions.retryRecovery());
   drawerRetry.dataset.agyTtAction = "retry-recovery";
   function mountSync() {
@@ -23964,6 +24244,8 @@ async function start(options, win, doc, release) {
   let binding;
   let accountEpoch = 0, authStatusEpoch = 0, statusSeq = 0, modelSeq = 0;
   let activeRuntimeGeneration = "";
+  let turnErrorBaselineGeneration = "";
+  let lastSeenTurnErrorSeq = 0;
   let cachedContextUsage = null;
   let cachedCacheFreshness = null;
   let cachedSessionId = null;
@@ -23986,6 +24268,7 @@ async function start(options, win, doc, release) {
   let panel;
   let statusBar;
   let consoleModal;
+  let turnErrorAlertModal;
   let promptInspector;
   function notify(message) {
     try {
@@ -24270,6 +24553,8 @@ async function start(options, win, doc, release) {
     view.loading = false;
     signedTurnActive = false;
     activeRuntimeGeneration = "";
+    turnErrorBaselineGeneration = "";
+    lastSeenTurnErrorSeq = 0;
     cachedContextUsage = null;
     cachedCacheFreshness = null;
     cachedSessionId = null;
@@ -25162,6 +25447,13 @@ async function start(options, win, doc, release) {
         ...currentChatIdentity ? { chatIdentity: currentChatIdentity } : {}
       }, { timeoutMs: 4e3, signal });
       if (auth !== a || !canAttachTurnTicket(data, t) || !intent.ticketToken.trim()) return;
+      const intentGeneration = typeof intent.runtimeGeneration === "string" && intent.runtimeGeneration ? intent.runtimeGeneration : activeRuntimeGeneration || a.nodeId + ":" + a.instanceId;
+      if (intentGeneration && typeof intent.turnErrorSeq === "number" && Number.isSafeInteger(intent.turnErrorSeq) && intent.turnErrorSeq >= 0) {
+        if (turnErrorBaselineGeneration !== intentGeneration) {
+          turnErrorBaselineGeneration = intentGeneration;
+          lastSeenTurnErrorSeq = intent.turnErrorSeq;
+        }
+      }
       if (view.offline) {
         view.offline = false;
         view.error = "";
@@ -25196,6 +25488,30 @@ async function start(options, win, doc, release) {
   function snapshot() {
     const seq = bindingOpSeq, epoch = chatEpoch, session = sessionEpoch;
     return () => !disposed && seq === bindingOpSeq && epoch === chatEpoch && session === sessionEpoch;
+  }
+  function parseStatusTurnError(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const rec = raw;
+    const seq = typeof rec.seq === "number" && Number.isSafeInteger(rec.seq) && rec.seq > 0 ? rec.seq : 0;
+    if (!seq) return null;
+    const normalized = normalizeAcpTurnErrorEvent(rec);
+    if (!normalized.errorCode && !normalized.httpStatus) return null;
+    return { ...normalized, seq };
+  }
+  function reconcileLastTurnError(status, nodeAuth) {
+    const generation = typeof status.runtimeGeneration === "string" && status.runtimeGeneration ? status.runtimeGeneration : nodeAuth.nodeId + ":" + nodeAuth.instanceId;
+    const parsed = parseStatusTurnError(status.lastTurnError);
+    if (turnErrorBaselineGeneration !== generation) {
+      turnErrorBaselineGeneration = generation;
+      lastSeenTurnErrorSeq = parsed ? parsed.seq : 0;
+      return;
+    }
+    if (!parsed || parsed.seq <= lastSeenTurnErrorSeq) return;
+    lastSeenTurnErrorSeq = parsed.seq;
+    if (shouldShowPersistentTurnErrorModal(parsed)) {
+      turnErrorAlertModal?.show(parsed);
+    }
+    consoleModal?.refreshLogsIfVisible();
   }
   async function refreshStatus() {
     if (disposed || view.working) return false;
@@ -25264,6 +25580,7 @@ async function start(options, win, doc, release) {
       clearHostRecoveryTimer();
       ensureHostOnlineStatus();
       render();
+      reconcileLastTurnError(status, a);
       if (consoleClient.hasPendingConfigSync()) {
         void consoleClient.syncConfigIfDirty({ silent: true });
       }
@@ -26641,6 +26958,15 @@ async function start(options, win, doc, release) {
     doc.body?.append(consoleModal.root);
   } catch {
   }
+  turnErrorAlertModal = createTurnErrorAlertModal({
+    doc,
+    onOpenUsage: () => consoleModal.open("usage"),
+    onOpenLogs: () => consoleModal.open("logs")
+  });
+  try {
+    doc.body?.append(turnErrorAlertModal.root);
+  } catch {
+  }
   statusBar = mountAcpStatusBar(doc, {
     onSelectModel: (modelId) => {
       if (view.models.length === 0 || !view.models.some((m) => m.id === modelId)) {
@@ -26757,6 +27083,7 @@ async function start(options, win, doc, release) {
     for (const off of cleanup) off();
     cleanup.length = 0;
     statusBar.cleanup();
+    turnErrorAlertModal.dispose();
     consoleModal.dispose();
     promptInspector.destroy();
     panel.dispose();
@@ -26900,6 +27227,7 @@ async function start(options, win, doc, release) {
       consoleClient,
       statusBar,
       consoleModal,
+      turnErrorAlertModal,
       promptInspector,
       dispose,
       get disposed() {
