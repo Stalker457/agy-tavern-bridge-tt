@@ -1397,8 +1397,13 @@ function normalizeMainTurnType(raw) {
 function record(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
+function matchesExpectedModel(actual, expected) {
+  if (expected === void 0 || expected === "") return true;
+  if (typeof expected === "string") return actual === expected;
+  return typeof actual === "string" && expected.includes(actual);
+}
 function isAllowedMainTurnPayload(data, isValidEndpoint, options = {}) {
-  if (!record(data) || data.chat_completion_source !== "custom" || options.requireOpenAiCompatFormat && data.custom_api_format !== "openai_compat" || options.expectedModel && data.model !== options.expectedModel || isValidEndpoint(data.custom_url) !== true || !ALLOWED_MAIN_TURN_TYPES.has(normalizeMainTurnType(data.type)) || data.dryRun === true || data.quiet === true) return false;
+  if (!record(data) || data.chat_completion_source !== "custom" || options.requireOpenAiCompatFormat && data.custom_api_format !== "openai_compat" || !matchesExpectedModel(data.model, options.expectedModel) || isValidEndpoint(data.custom_url) !== true || !ALLOWED_MAIN_TURN_TYPES.has(normalizeMainTurnType(data.type)) || data.dryRun === true || data.quiet === true) return false;
   for (const list of [data.tools, data.functions]) {
     if (list != null && (!Array.isArray(list) || list.length)) return false;
   }
@@ -3289,6 +3294,12 @@ function normalizeAcpLogsClearResponse(value) {
     debugEnabled: raw.debugEnabled === true
   };
 }
+function formatQuotaCooldownHint(seconds, fallbackSec = 30) {
+  const raw = Number(seconds);
+  const fb = Number.isFinite(fallbackSec) && fallbackSec > 0 ? Math.max(1, Math.trunc(fallbackSec)) : 30;
+  const sec = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.ceil(raw)) : fb;
+  return `${sec}\u79D2\u540E\u53EF\u518D\u6B21\u67E5\u8BE2`;
+}
 
 // src/shared/ui/acp-constants.ts
 var ENGINE_MODE_CONFIRM_NOTICE_TEXT = "\u5207\u81F3 ACP \u6A21\u5F0F\u53EF\u5168\u7AEF\u76F4\u804A\u4E0E\u771F\u6D41\u5F0F\u8F93\u51FA\uFF1B\u4EC5\u9650\u4E2A\u4EBA\u81EA\u7528\uFF0C\u5DF2\u81EA\u52A8\u62E6\u622A\u540E\u53F0\u6269\u5C55\u4E0E\u5DE5\u5177\u8C03\u7528\uFF0C\u968F\u65F6\u53EF\u5207\u56DE\u5B89\u5168\u6A21\u5F0F\u3002";
@@ -3322,7 +3333,7 @@ function computeAcpCacheHit(usage) {
 
 // src/shared/version.ts
 var AGY_PLUGIN_VERSION = "0.0.8" ? "0.0.8" : "0.0.0-dev";
-var PLUGIN_COMMIT = true ? "14884eb".trim() : "";
+var PLUGIN_COMMIT = true ? "cb9324c".trim() : "";
 
 // src/shared/ui/preset-reader.ts
 var ST_DUMMY_CHARACTER_ID2 = 100001;
@@ -5034,7 +5045,6 @@ function createConsoleModal(options = {}) {
   let accountRefreshButtons = [];
   let quotaCooldownHints = [];
   let accountCooldownHints = [];
-  let quotaCooldownHintUntil = 0;
   let accountCooldownHintUntil = 0;
   let quotaCooldownHintTimer = null;
   let accountCooldownHintTimer = null;
@@ -5413,6 +5423,7 @@ function createConsoleModal(options = {}) {
   const dock = () => {
     if (disposed || !opened || docked) return;
     docked = true;
+    clearQuotaCooldownTick();
     modal.classList.add("agy-hidden");
     modal.dataset.docked = "true";
     backdrop.dataset.docked = "true";
@@ -5433,6 +5444,8 @@ function createConsoleModal(options = {}) {
     modal.dataset.docked = "false";
     backdrop.dataset.docked = "false";
     ensureInitialPosition();
+    paintCooldownHints();
+    scheduleQuotaCooldownTick();
   };
   const sectionCard = (titleText) => {
     const card = createNode(doc, "section", "agy-console-card");
@@ -5486,6 +5499,8 @@ function createConsoleModal(options = {}) {
     const sec = Math.max(0, Math.trunc(Number(seconds) || 0));
     if (sec <= 0) return;
     cooldownUntil = Math.max(cooldownUntil, now() + sec * 1e3);
+    paintCooldownHints();
+    scheduleQuotaCooldownTick();
   };
   let usageRequestSeq = 0;
   let detailsRequestSeq = 0;
@@ -6591,10 +6606,28 @@ function createConsoleModal(options = {}) {
     scheduleConfirmTick();
   };
   const remainingCooldownSec = () => Math.max(0, Math.ceil((cooldownUntil - now()) / 1e3));
+  const clearQuotaCooldownTick = () => {
+    if (quotaCooldownHintTimer !== null) {
+      clearTimeout(quotaCooldownHintTimer);
+      quotaCooldownHintTimer = null;
+    }
+  };
+  const scheduleQuotaCooldownTick = () => {
+    clearQuotaCooldownTick();
+    if (disposed || !opened || docked) return;
+    const remainingMs = cooldownUntil - now();
+    if (remainingMs <= 0) return;
+    const delay = Math.max(16, remainingMs % 1e3 || 1e3);
+    quotaCooldownHintTimer = setTimeout(() => {
+      quotaCooldownHintTimer = null;
+      if (disposed || !opened || docked) return;
+      paintCooldownHints();
+      if (remainingCooldownSec() > 0) scheduleQuotaCooldownTick();
+    }, delay);
+  };
   const paintCooldownHints = () => {
     const current = now();
-    const paintGroup = (nodes, until, text) => {
-      const visible = until > current;
+    const applyGroup = (nodes, visible, text) => {
       for (const node of nodes) {
         node.textContent = visible ? text : "";
         node.hidden = !visible;
@@ -6603,45 +6636,47 @@ function createConsoleModal(options = {}) {
         node.classList.toggle("agy-hidden", !visible);
       }
     };
-    paintGroup(quotaCooldownHints, quotaCooldownHintUntil, CONSOLE_QUOTA_COOLDOWN_HINT_TEXT);
-    paintGroup(
+    const quotaRemaining = remainingCooldownSec();
+    applyGroup(
+      quotaCooldownHints,
+      quotaRemaining > 0,
+      quotaRemaining > 0 ? formatQuotaCooldownHint(quotaRemaining) : ""
+    );
+    applyGroup(
       accountCooldownHints,
-      accountCooldownHintUntil,
+      accountCooldownHintUntil > current,
       CONSOLE_ACCOUNT_REFRESH_COOLDOWN_HINT_TEXT
     );
   };
   const hideCooldownHints = (which) => {
-    const timer = which === "quota" ? quotaCooldownHintTimer : accountCooldownHintTimer;
-    if (timer !== null) clearTimeout(timer);
     if (which === "quota") {
-      quotaCooldownHintTimer = null;
-      quotaCooldownHintUntil = 0;
-    } else {
-      accountCooldownHintTimer = null;
-      accountCooldownHintUntil = 0;
+      clearQuotaCooldownTick();
+      paintCooldownHints();
+      return;
     }
+    if (accountCooldownHintTimer !== null) {
+      clearTimeout(accountCooldownHintTimer);
+      accountCooldownHintTimer = null;
+    }
+    accountCooldownHintUntil = 0;
     paintCooldownHints();
   };
   const showCooldownHints = (which) => {
+    if (which === "quota") {
+      paintCooldownHints();
+      scheduleQuotaCooldownTick();
+      return;
+    }
     const until = now() + CONSOLE_COOLDOWN_HINT_MS;
-    const previous = which === "quota" ? quotaCooldownHintTimer : accountCooldownHintTimer;
-    if (previous !== null) clearTimeout(previous);
-    if (which === "quota") quotaCooldownHintUntil = until;
-    else accountCooldownHintUntil = until;
+    if (accountCooldownHintTimer !== null) clearTimeout(accountCooldownHintTimer);
+    accountCooldownHintUntil = until;
     paintCooldownHints();
-    const timer = setTimeout(() => {
+    accountCooldownHintTimer = setTimeout(() => {
       if (disposed) return;
-      if (which === "quota") {
-        quotaCooldownHintTimer = null;
-        if (now() >= quotaCooldownHintUntil) quotaCooldownHintUntil = 0;
-      } else {
-        accountCooldownHintTimer = null;
-        if (now() >= accountCooldownHintUntil) accountCooldownHintUntil = 0;
-      }
+      accountCooldownHintTimer = null;
+      if (now() >= accountCooldownHintUntil) accountCooldownHintUntil = 0;
       paintCooldownHints();
     }, CONSOLE_COOLDOWN_HINT_MS);
-    if (which === "quota") quotaCooldownHintTimer = timer;
-    else accountCooldownHintTimer = timer;
   };
   const showQuotaCooldownHint = () => {
     showCooldownHints("quota");
@@ -14186,6 +14221,7 @@ function createConsoleModal(options = {}) {
     ensureInitialPosition();
     doc.addEventListener("keydown", onDocumentKeyDown);
     render({ resetScroll: true });
+    scheduleQuotaCooldownTick();
     paintQuotaButton();
     paintAccountBusy();
     if (activeTab === "usage") {
@@ -14393,6 +14429,9 @@ function createConsoleModal(options = {}) {
       if (patch.activeNodeId?.trim() && patch.activeNodeId.trim() !== activeNodeId) resetNodeLogin();
       if (!isAuthActionPending() && "quota" in patch && patch.quota !== void 0) {
         quota = patch.quota;
+        if (patch.quota && typeof patch.quota.cooldownRemainingSec === "number" && patch.quota.cooldownRemainingSec > 0) {
+          syncQuotaCooldown(patch.quota.cooldownRemainingSec);
+        }
       }
       if (typeof patch.statusText === "string") statusText = patch.statusText.trim();
       if (typeof patch.selectedModel === "string") selectedModel = patch.selectedModel.trim();
@@ -14782,6 +14821,7 @@ function resolveAccountDisplayText(accountLabel, authenticated = false, noAvaila
   }
   return ACP_QUOTA_ACCOUNT_UNNAMED_TEXT;
 }
+var ACP_QUOTA_COOLDOWN_FALLBACK_SEC = 30;
 function formatStatusBarQuota(quota, selectedModelId = "", loading = false, nowMs = Date.now(), accountLabel = "", authenticated = false, noAvailableNodes = false, authState) {
   const pools = quota?.pools ?? [];
   const activePool = pickQuotaPool(pools, selectedModelId);
@@ -17799,7 +17839,10 @@ function resetToolPromptMacroSyncState(state) {
 }
 
 // src/tt-ui-extension/external-client.ts
-var BRIDGE_MODEL_ID = "antigravity-bridge";
+var BRIDGE_MODEL_ID = "antigravity-gemini";
+var LEGACY_BRIDGE_MODEL_ID = "antigravity-bridge";
+var ACCEPTED_BRIDGE_MODEL_IDS = [BRIDGE_MODEL_ID, LEGACY_BRIDGE_MODEL_ID];
+var isBridgeModelId = (value) => typeof value === "string" && (value === BRIDGE_MODEL_ID || value === LEGACY_BRIDGE_MODEL_ID);
 var BRIDGE_V1_PATH = "/tt/v1";
 var TT_BRIDGE_PROTOCOL_VERSION = 1;
 var TT_CLIENT_ID_HEADER_NAME = "X-Agy-Client-Id";
@@ -18261,7 +18304,7 @@ function validPairResponse(v, nodeSecret) {
   if (!isValidBridgeSecretToken(uiToken) || !isValidBridgeSecretToken(v1ApiKey)) return false;
   if (uiToken === v1ApiKey || uiToken === nodeSecret || v1ApiKey === nodeSecret) return false;
   if (containsCredential(instanceId, [nodeSecret, uiToken, v1ApiKey])) return false;
-  return v.v1Path === BRIDGE_V1_PATH && v.bridgeModel === BRIDGE_MODEL_ID;
+  return v.v1Path === BRIDGE_V1_PATH && isBridgeModelId(v.bridgeModel);
 }
 function statusKind(status, path, serverCode) {
   switch (status) {
@@ -18767,6 +18810,14 @@ function equal(a, b) {
 function matches(target, fields) {
   return Object.entries(fields).every(([k, field]) => equal(target[k], field.applied));
 }
+function matchesEndpoint(target, endpoint) {
+  return Object.entries(endpoint).every(([k, field]) => {
+    if (k === "custom_model" && isBridgeModelId(target[k]) && isBridgeModelId(field.applied)) {
+      return true;
+    }
+    return equal(target[k], field.applied);
+  });
+}
 function assign(target, fields, restore = false) {
   for (const [key, field] of Object.entries(fields)) {
     if (restore && !field.existed) delete target[key];
@@ -18880,7 +18931,7 @@ var HostAdapter = class {
     if (owned) return owned;
     const urls = record2(store) && Array.isArray(store.nodes) ? store.nodes.filter(record2).map((n) => n.v1Url) : [];
     urls.push(target, binding.targetV1Url);
-    return profiles.find((p) => p.name === BRIDGE_PROFILE_NAME && p.api === "custom" && p.model === BRIDGE_MODEL_ID && urls.some((url) => typeof url === "string" && url.endsWith("/tt/v1") && isExactExternalBridgeV1Url(p["api-url"], url))) ?? null;
+    return profiles.find((p) => p.name === BRIDGE_PROFILE_NAME && p.api === "custom" && isBridgeModelId(p.model) && urls.some((url) => typeof url === "string" && url.endsWith("/tt/v1") && isExactExternalBridgeV1Url(p["api-url"], url))) ?? null;
   }
   getBridgeProfileId() {
     const profile = this.findBridgeProfile(this.extensionSettings.connectionManager);
@@ -18965,6 +19016,15 @@ var HostAdapter = class {
     })) {
       const el = doc.querySelector("#" + id);
       if (record2(el) && "value" in el) el.value = value ?? "";
+    }
+    const modelSelect = doc.querySelector("#model_custom_select");
+    if (record2(modelSelect) && "value" in modelSelect) {
+      const targetModel = typeof this.settings.custom_model === "string" ? this.settings.custom_model : "";
+      const rawOptions = modelSelect.options && typeof modelSelect.options.length === "number" ? Array.from(modelSelect.options) : typeof modelSelect.querySelectorAll === "function" ? Array.from(modelSelect.querySelectorAll("option")) : [];
+      const hasOption = targetModel.length > 0 && rawOptions.some((opt) => record2(opt) && opt.value === targetModel);
+      if (hasOption && modelSelect.value !== targetModel) {
+        modelSelect.value = targetModel;
+      }
     }
     const baseUrl = typeof this.settings.custom_url === "string" ? this.settings.custom_url.trim().replace(/\/+$/, "") : "";
     for (const previewId of ["custom_api_url_preview", "custom_endpoint_preview"]) {
@@ -19083,8 +19143,52 @@ var HostAdapter = class {
       legacy: capture(oai, { custom_include_headers: "", custom_include_body: "", custom_exclude_body: "" })
     };
   }
+  emitModelChanged(model) {
+    const source = this.ctx.eventSource;
+    if (!record2(source) || typeof source.emit !== "function") return;
+    const eventName = (record2(this.ctx.eventTypes) && typeof this.ctx.eventTypes.CHATCOMPLETION_MODEL_CHANGED === "string" ? this.ctx.eventTypes.CHATCOMPLETION_MODEL_CHANGED : "") || "chatcompletion_model_changed";
+    try {
+      const result = source.emit(eventName, model);
+      if (record2(result) && typeof result.catch === "function") {
+        result.catch(() => {
+        });
+      }
+    } catch {
+    }
+  }
+  pendingLegacyModelUrl = null;
+  hasPendingLegacyBridgeModelPersist(expectedV1Url) {
+    return this.pendingLegacyModelUrl === expectedV1Url && !this.isGenerating() && this.ownsConnection(expectedV1Url);
+  }
+  markLegacyBridgeModelPersisted(expectedV1Url) {
+    if (this.pendingLegacyModelUrl === expectedV1Url) this.pendingLegacyModelUrl = null;
+  }
+  migrateLegacyBridgeModel(expectedV1Url) {
+    if (this.isGenerating() || !this.ownsConnection(expectedV1Url)) return false;
+    const oai = this.settings;
+    const manager = this.extensionSettings.connectionManager;
+    const profile = this.findBridgeProfile(manager, expectedV1Url);
+    let modelChanged = false;
+    let profileChanged = false;
+    if (oai.custom_model === LEGACY_BRIDGE_MODEL_ID) {
+      oai.custom_model = BRIDGE_MODEL_ID;
+      modelChanged = true;
+    }
+    if (profile && profile.model === LEGACY_BRIDGE_MODEL_ID) {
+      profile.model = BRIDGE_MODEL_ID;
+      profileChanged = true;
+    }
+    if (!modelChanged && !profileChanged) return false;
+    this.pendingLegacyModelUrl = expectedV1Url;
+    this.syncControls();
+    if (modelChanged) {
+      this.emitModelChanged(BRIDGE_MODEL_ID);
+    }
+    return true;
+  }
   applyConnection(s) {
     const oai = this.settings;
+    const prevModel = oai.custom_model;
     const manager = this.extensionSettings.connectionManager;
     const targetUrl = s.endpoint.custom_url?.applied;
     const targetSecret = s.activeSecret?.applied;
@@ -19104,6 +19208,9 @@ var HostAdapter = class {
     assign(oai, s.api);
     assign(oai, s.endpoint);
     this.changeMainAPI(s.main_api.applied);
+    if (typeof oai.custom_model === "string" && oai.custom_model !== prevModel) {
+      this.emitModelChanged(oai.custom_model);
+    }
   }
   isBridgeManagedSelection(manager) {
     if (!record2(manager)) return true;
@@ -19141,7 +19248,7 @@ var HostAdapter = class {
       activeSecretId = null;
       activeSecretCount = 0;
     }
-    const routeMatches = !this.hasSelectedConnectionProfileOrItem() && typeof expectedV1Url === "string" && expectedV1Url.length > 0 && mainApi === "openai" && chatCompletionSource === "custom" && customApiFormat === "openai_compat" && customModel === BRIDGE_MODEL_ID && isExactExternalBridgeV1Url(customUrl, expectedV1Url);
+    const routeMatches = !this.hasSelectedConnectionProfileOrItem() && typeof expectedV1Url === "string" && expectedV1Url.length > 0 && mainApi === "openai" && chatCompletionSource === "custom" && customApiFormat === "openai_compat" && isBridgeModelId(customModel) && isExactExternalBridgeV1Url(customUrl, expectedV1Url);
     const secretMatches = expectedSecretId === null || activeSecretCount === 1 && activeSecretId === expectedSecretId;
     return {
       mainApi,
@@ -19158,7 +19265,7 @@ var HostAdapter = class {
   }
   ownsConnection(expectedV1Url) {
     const oai = this.settings;
-    return !this.hasSelectedConnectionProfileOrItem() && this.script.main_api === "openai" && oai.chat_completion_source === "custom" && oai.custom_api_format === "openai_compat" && oai.custom_model === BRIDGE_MODEL_ID && typeof expectedV1Url === "string" && isExactExternalBridgeV1Url(oai.custom_url, expectedV1Url);
+    return !this.hasSelectedConnectionProfileOrItem() && this.script.main_api === "openai" && oai.chat_completion_source === "custom" && oai.custom_api_format === "openai_compat" && isBridgeModelId(oai.custom_model) && typeof expectedV1Url === "string" && isExactExternalBridgeV1Url(oai.custom_url, expectedV1Url);
   }
   restoreConnection(s) {
     const oai = this.settings;
@@ -19166,7 +19273,7 @@ var HostAdapter = class {
     const params = oai.additional_parameters_by_source;
     const expectedUrlField = s.endpoint.custom_url;
     const expectedUrl = expectedUrlField?.applied;
-    const routeMatches = !this.hasSelectedConnectionProfileOrItem() && typeof expectedUrl === "string" && this.script.main_api === s.main_api.applied && matches(oai, s.api) && matches(oai, s.endpoint) && isExactExternalBridgeV1Url(oai.custom_url, expectedUrl);
+    const routeMatches = !this.hasSelectedConnectionProfileOrItem() && typeof expectedUrl === "string" && this.script.main_api === s.main_api.applied && matches(oai, s.api) && matchesEndpoint(oai, s.endpoint) && isExactExternalBridgeV1Url(oai.custom_url, expectedUrl);
     if (!routeMatches) {
       this.syncControls();
       return;
@@ -19210,7 +19317,7 @@ var HostAdapter = class {
         if (data.bypass === true) return { ok: false, reason: "bypassed" };
         if (data.error) return { ok: false, reason: "api_error" };
         const models = Array.isArray(data.data) ? data.data.filter(record2) : [];
-        return models.some((m) => m.id === BRIDGE_MODEL_ID) ? { ok: true, models } : { ok: false, reason: "model_missing" };
+        return models.some((m) => isBridgeModelId(m.id)) ? { ok: true, models } : { ok: false, reason: "model_missing" };
       });
     } catch (error) {
       if (error instanceof ExternalBridgeError && error.kind === "timeout") return { ok: false, reason: "timeout" };
@@ -20101,7 +20208,7 @@ var ExternalBinding = class {
     if (pairResult.v1Path !== void 0 && pairResult.v1Path !== BRIDGE_V1_PATH) {
       throw new TtBindingError("INVALID_PAIRING", "\u8282\u70B9 V1 \u8DEF\u5F84\u4E0D\u7B26\u5408\u5F53\u524D\u534F\u8BAE\u7248\u672C\u3002");
     }
-    if (pairResult.bridgeModel !== void 0 && pairResult.bridgeModel !== BRIDGE_MODEL_ID) {
+    if (pairResult.bridgeModel !== void 0 && !isBridgeModelId(pairResult.bridgeModel)) {
       throw new TtBindingError("INVALID_PAIRING", "\u8282\u70B9\u4F7F\u7528\u7684\u6865\u63A5\u6A21\u578B\u4E0D\u7B26\u5408\u5F53\u524D\u534F\u8BAE\u7248\u672C\u3002");
     }
     const hasCaPem = pairing.hasCaPem === true || typeof pairing.caPem === "string" && pairing.caPem.length > 0;
@@ -20939,6 +21046,17 @@ var ExternalBinding = class {
           binding = store.binding;
         }
         return { status: "external_api", activeNodeId: node.id };
+      }
+      if (this.host.migrateLegacyBridgeModel(node.v1Url) || this.host.hasPendingLegacyBridgeModelPersist(node.v1Url)) {
+        try {
+          await this.host.withConnectionValidationSuspended("agy-tt-migrate-model", async () => {
+            signal?.throwIfAborted();
+            const saved = await this.host.saveSettings();
+            if (saved === true) this.host.markLegacyBridgeModelPersisted(node.v1Url);
+          });
+        } catch {
+        }
+        signal?.throwIfAborted();
       }
       if (binding.pendingDeleteSecretId) {
         signal?.throwIfAborted();
@@ -22456,7 +22574,26 @@ function buildLocalPromptLayersPayload(config, options = {}) {
   };
 }
 function createTtConsoleClient(options) {
-  const { host, preferences, usageStore, usageSync } = options;
+  const { host, preferences, usageStore, usageSync, now = Date.now } = options;
+  const quotaTimers = /* @__PURE__ */ new WeakMap();
+  function noteQuotaSnapshot(quota) {
+    if (quota && quota.cooldownRemainingSec > 0 && !quotaTimers.has(quota)) {
+      quotaTimers.set(quota, { startedAt: now(), totalMs: quota.cooldownRemainingSec * 1e3 });
+    }
+  }
+  function projectQuota(quota = host.getQuota()) {
+    if (!quota) return EMPTY_QUOTA2;
+    noteQuotaSnapshot(quota);
+    const entry = quotaTimers.get(quota);
+    if (!entry) return quota;
+    const elapsed = now() - entry.startedAt;
+    if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= entry.totalMs) {
+      entry.totalMs = 0;
+      return { ...quota, cooldownRemainingSec: 0 };
+    }
+    const remaining = Math.ceil((entry.totalMs - elapsed) / 1e3);
+    return { ...quota, cooldownRemainingSec: Math.min(quota.cooldownRemainingSec, remaining) };
+  }
   const confirmed = /* @__PURE__ */ new Map();
   const configQueues = /* @__PURE__ */ new Map();
   const configKey = (node) => [preferences.getClientId(), node.nodeId, node.instanceId].join(":");
@@ -22483,7 +22620,7 @@ function createTtConsoleClient(options) {
     }
     host.onAccountOrQuotaUpdated?.(merged);
     const { accountLabel, authenticated, authState, quota } = merged;
-    return { ...res, accountLabel, authenticated, authState, quota: quota ?? EMPTY_QUOTA2 };
+    return { ...res, accountLabel, authenticated, authState, quota: projectQuota(quota) };
   }
   function staleAccount() {
     return { ...createEmptyAcpAuthStatus(), ok: false, stale: true, message: "\u8282\u70B9\u6216\u8D26\u53F7\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u3002" };
@@ -22648,6 +22785,7 @@ function createTtConsoleClient(options) {
     };
   }
   const adapter = {
+    noteQuotaSnapshot,
     syncConfigIfDirty,
     noteRemoteRuntimeState,
     hasPendingConfigSync,
@@ -22682,7 +22820,7 @@ function createTtConsoleClient(options) {
           activeNodeId: activeNode?.id ?? ""
         },
         contextUsage: host.getContextUsage(),
-        quota: host.getQuota() ?? EMPTY_QUOTA2,
+        quota: projectQuota(),
         accountLabel: account.accountLabel,
         authenticated: account.authenticated,
         ...account.cooldownSec !== void 0 ? { accountCooldownRemainingSec: account.cooldownSec } : {}
@@ -23150,7 +23288,7 @@ function createTtConsoleClient(options) {
       try {
         const res = await activeAuth.client.getAuthStatus(host.getSignal());
         if (!current()) return staleAccount();
-        return enrichAuthStatus(res.ok ? applyEvidence(res) : { ...res, ...host.getAccountState(), quota: host.getQuota() ?? EMPTY_QUOTA2 }, activeNode);
+        return enrichAuthStatus(res.ok ? applyEvidence(res) : { ...res, ...host.getAccountState(), quota: projectQuota() }, activeNode);
       } catch (error) {
         if (!current()) return staleAccount();
         return enrichAuthStatus(
@@ -23159,7 +23297,7 @@ function createTtConsoleClient(options) {
             ok: false,
             state: "error",
             ...host.getAccountState(),
-            quota: host.getQuota() ?? EMPTY_QUOTA2,
+            quota: projectQuota(),
             message: describeClientError(error, "\u65E0\u6CD5\u8BFB\u53D6\u8282\u70B9\u8D26\u53F7\u72B6\u6001\u3002")
           },
           activeNode
@@ -23736,6 +23874,15 @@ function describeProbeReason(reason) {
       return reason || "\u672A\u77E5\u9519\u8BEF";
   }
 }
+function resolveStorage(win, provided) {
+  if (provided) return provided;
+  try {
+    const s = win?.localStorage ?? globalThis.localStorage;
+    return typeof s?.getItem === "function" && typeof s?.setItem === "function" && typeof s?.removeItem === "function" ? s : void 0;
+  } catch {
+    return void 0;
+  }
+}
 async function start(options, win, doc, release) {
   const getContext = options.getContext ?? (() => win.SillyTavern.getContext());
   const ctx = getContext();
@@ -23744,7 +23891,8 @@ async function start(options, win, doc, release) {
   const host = result.adapter;
   const events = ctx.eventSource;
   const now = options.now ?? Date.now;
-  const { fetchImpl, storage } = options;
+  const { fetchImpl } = options;
+  const storage = resolveStorage(win, options.storage);
   const toast = options.toast;
   const customOfflineReconnectDelays = Array.isArray(options.offlineReconnectDelaysMs) && options.offlineReconnectDelaysMs.length > 0 && options.offlineReconnectDelaysMs.every((ms) => typeof ms === "number" && Number.isFinite(ms) && ms > 0) ? options.offlineReconnectDelaysMs : null;
   const offlineReconnectDelays = customOfflineReconnectDelays ?? OFFLINE_RECONNECT_LOOPBACK_DELAYS_MS;
@@ -23807,6 +23955,7 @@ async function start(options, win, doc, release) {
   let lastHostRecoveryAt = 0;
   let syncingHostOnlineStatus = false;
   let routeInputTimer;
+  let postTurnRouteTimer;
   let freshTimer;
   let freshnessTimer;
   let freshArmedUntil = 0;
@@ -23827,8 +23976,8 @@ async function start(options, win, doc, release) {
   let unknownAuthRetryTimer;
   let unknownAuthRetries = 0;
   let quotaRefreshing = false, quotaSeq = 0;
-  const quotaAutoAttemptByNode = /* @__PURE__ */ new Map();
-  let quotaAutoAttemptLoaded = false;
+  let lastQuotaCooldownNotifyAt = 0;
+  const pendingQuotaAttempts = /* @__PURE__ */ new Map();
   let restoreConsoleTabOnInspectorClose = null;
   const toolPromptSyncState = createToolPromptMacroSyncState();
   const cleanup = [];
@@ -24028,82 +24177,69 @@ async function start(options, win, doc, release) {
     unknownAuthRetries = 0;
     clearUnknownAuthRetryTimer();
   }
-  function ensureQuotaAutoAttemptsLoaded() {
-    if (quotaAutoAttemptLoaded) return;
-    quotaAutoAttemptLoaded = true;
+  function mergedQuotaAutoAttempts(ts) {
+    const active2 = (at) => Number.isFinite(at) && at > 0 && at <= ts && ts - at < TT_QUOTA_AUTO_COOLDOWN_MS;
+    for (const [nodeId, at] of pendingQuotaAttempts) {
+      if (!active2(at)) pendingQuotaAttempts.delete(nodeId);
+    }
+    const attempts = new Map(pendingQuotaAttempts);
     try {
       const raw = storage?.getItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
-      if (!raw) return;
+      if (!raw) return attempts;
       const parsed = JSON.parse(raw);
       if (!parsed || parsed.v !== 1 || !parsed.nodes || typeof parsed.nodes !== "object" || Array.isArray(parsed.nodes)) {
-        return;
+        return attempts;
       }
       for (const [nodeId, value] of Object.entries(parsed.nodes)) {
-        if (typeof nodeId === "string" && nodeId.trim() && typeof value === "number" && Number.isFinite(value) && value > 0) {
-          quotaAutoAttemptByNode.set(nodeId, Math.trunc(value));
+        if (nodeId.trim() && typeof value === "number" && active2(value)) {
+          attempts.set(nodeId, Math.max(attempts.get(nodeId) ?? 0, value));
         }
       }
     } catch {
     }
+    return attempts;
   }
-  function persistQuotaAutoAttempts() {
+  function persistQuotaAutoAttempts(ts, clearedNodeId) {
+    const attempts = mergedQuotaAutoAttempts(ts);
     if (!storage) return;
+    if (clearedNodeId) attempts.delete(clearedNodeId);
     try {
-      const ts = now();
-      const entries = [];
-      for (const [nodeId, at] of quotaAutoAttemptByNode.entries()) {
-        if (!Number.isFinite(at) || at <= 0) {
-          quotaAutoAttemptByNode.delete(nodeId);
-          continue;
-        }
-        const elapsed = ts - at;
-        if (Number.isFinite(elapsed) && elapsed >= TT_QUOTA_AUTO_COOLDOWN_MS) {
-          quotaAutoAttemptByNode.delete(nodeId);
-          continue;
-        }
-        entries.push([nodeId, at]);
-      }
+      const entries = Array.from(attempts);
       if (entries.length === 0) {
         storage.removeItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
-        return;
+      } else {
+        entries.sort((a, b) => b[1] - a[1]);
+        const nodes = Object.fromEntries(entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES));
+        storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
       }
-      entries.sort((a, b) => b[1] - a[1]);
-      const kept = entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES);
-      const nodes = {};
-      for (const [nodeId, at] of kept) nodes[nodeId] = at;
-      storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
+      pendingQuotaAttempts.clear();
     } catch {
     }
-  }
-  function readQuotaAutoAttemptAt(nodeId) {
-    if (!nodeId) return 0;
-    ensureQuotaAutoAttemptsLoaded();
-    return quotaAutoAttemptByNode.get(nodeId) ?? 0;
   }
   function recordQuotaAutoAttempt(nodeId, ts = now()) {
     if (!nodeId || !Number.isFinite(ts) || ts <= 0) return;
-    ensureQuotaAutoAttemptsLoaded();
-    quotaAutoAttemptByNode.set(nodeId, Math.trunc(ts));
-    persistQuotaAutoAttempts();
+    pendingQuotaAttempts.set(nodeId, Math.trunc(ts));
+    persistQuotaAutoAttempts(ts);
   }
   function clearQuotaAutoCooldown(nodeId) {
     if (!nodeId) return;
-    ensureQuotaAutoAttemptsLoaded();
-    if (!quotaAutoAttemptByNode.delete(nodeId)) return;
-    persistQuotaAutoAttempts();
+    pendingQuotaAttempts.delete(nodeId);
+    persistQuotaAutoAttempts(now(), nodeId);
   }
   function isQuotaAutoRefreshInCooldown(nodeId) {
-    const lastAttemptAt = readQuotaAutoAttemptAt(nodeId);
-    if (lastAttemptAt <= 0) return false;
-    const elapsed = now() - lastAttemptAt;
-    return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < TT_QUOTA_AUTO_COOLDOWN_MS;
+    return mergedQuotaAutoAttempts(now()).has(nodeId);
   }
   function applyAccount(patch) {
+    const prevAuthState = cachedAuthState;
+    const prevAccountLabel = cachedAccountLabel;
+    const reauthenticated = prevAuthState === "unauthenticated" && patch.authenticated;
+    const switched = patch.accountLabel && prevAccountLabel && patch.accountLabel !== prevAccountLabel;
+    const signedOut = cachedAuthenticated && patch.authState === "unauthenticated";
+    if ((reauthenticated || switched || signedOut) && (!patch.quota?.available || patch.quota.error)) {
+      const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
+      if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
+    }
     if (patch.reset) {
-      if (!patch.quota?.available || Boolean(patch.quota.error)) {
-        const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
-        if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
-      }
       advanceAccountEpoch();
       if (!patch.authenticated && patch.authState === "unauthenticated") {
         modelSeq++;
@@ -24126,6 +24262,7 @@ async function start(options, win, doc, release) {
     }
   }
   function resetNodeRuntimeCaches() {
+    lastQuotaCooldownNotifyAt = 0;
     consoleModal?.invalidatePromptLayers();
     statusBar?.closeModelMenu();
     advanceAccountEpoch();
@@ -24302,6 +24439,7 @@ async function start(options, win, doc, release) {
     };
     if (auth?.nodeId !== node.id || auth?.instanceId !== node.instanceId || auth.uiToken !== token || !sameNodeEndpoint(auth.endpoint, node.endpoint)) {
       resetNodeRuntimeCaches();
+      cachedAuthState = "unknown";
     }
     auth = nodeAuth;
     view.credentialState = stateOverride ?? credentialState;
@@ -24409,6 +24547,14 @@ async function start(options, win, doc, release) {
       }
     }
     view.owned = owned;
+    if (owned && node && view.stage === "BOUND" && !view.working) {
+      try {
+        if (host.migrateLegacyBridgeModel?.(node.v1Url)) {
+          getContext().saveSettingsDebounced?.();
+        }
+      } catch {
+      }
+    }
     if (routeChanged && nextRoute === "bridge" && !view.working && !auth && node && owned && view.stage === "BOUND" && view.credentialState === "valid" && authorizeFromStorage(node) && authorized()) {
       const restored = auth;
       void refreshStatus().then((ok) => {
@@ -24785,6 +24931,7 @@ async function start(options, win, doc, release) {
       return;
     }
     if (!ALLOWED_MAIN_TURN_TYPES.has(rawType)) return;
+    clearPostTurnRouteTimer();
     const mainType = rawType || "normal";
     const beforeRoute = view.route;
     syncRouteState();
@@ -24837,6 +24984,37 @@ async function start(options, win, doc, release) {
     }
     void refreshStatus();
   }
+  const POST_TURN_ROUTE_RETRY_DELAYS_MS = [0, 50, 200];
+  function clearPostTurnRouteTimer() {
+    if (postTurnRouteTimer !== void 0) {
+      clearTimeout(postTurnRouteTimer);
+      postTurnRouteTimer = void 0;
+    }
+  }
+  function syncPostTurnRoute(attempt = 0) {
+    if (disposed || view.working) return;
+    syncRouteState();
+    if (disposed || view.working) return;
+    let stillGenerating = false;
+    try {
+      stillGenerating = host.isGenerating();
+    } catch {
+      stillGenerating = false;
+    }
+    if (!stillGenerating) {
+      clearPostTurnRouteTimer();
+      return;
+    }
+    const delay = POST_TURN_ROUTE_RETRY_DELAYS_MS[attempt];
+    if (delay === void 0) return;
+    clearPostTurnRouteTimer();
+    postTurnRouteTimer = setTimeout(() => {
+      postTurnRouteTimer = void 0;
+      if (disposed || view.working) return;
+      syncPostTurnRoute(attempt + 1);
+      if (!disposed) render();
+    }, delay);
+  }
   function stopTurn() {
     if (disposed) return;
     if (view.working) {
@@ -24850,6 +25028,7 @@ async function start(options, win, doc, release) {
     pendingGesture = null;
     turnSeq++;
     view.busy = false;
+    syncPostTurnRoute();
     render();
     triggerPostTurnSync();
   }
@@ -24870,6 +25049,7 @@ async function start(options, win, doc, release) {
       turnSeq++;
     }
     view.busy = false;
+    syncPostTurnRoute();
     render();
     triggerPostTurnSync();
   }
@@ -24898,7 +25078,7 @@ async function start(options, win, doc, release) {
     if (data === settings) return false;
     if (!isAllowedMainTurnPayload(data, (raw) => isExactExternalBridgeV1Url(raw, t.expectedV1Url), {
       requireOpenAiCompatFormat: true,
-      expectedModel: BRIDGE_MODEL_ID,
+      expectedModel: ACCEPTED_BRIDGE_MODEL_IDS,
       expectedSecretId: t.expectedSecretId
     })) return false;
     const record3 = data;
@@ -25077,6 +25257,7 @@ async function start(options, win, doc, release) {
         quota: cachedQuota
       }, status);
       applyAccount(mergedAccount);
+      consoleClient.noteQuotaSnapshot(mergedAccount.quota);
       if (cachedAuthState === "unknown" && !cachedAuthenticated) {
         scheduleUnknownAuthRetry(a.nodeId, accountEpoch);
       }
@@ -26199,8 +26380,9 @@ async function start(options, win, doc, release) {
       return;
     }
     if (!force) {
+      if (cachedAuthState === "unauthenticated" && !cachedAuthenticated) return;
       if (isQuotaAutoRefreshInCooldown(a.nodeId)) return;
-      if (readQuotaAutoAttemptAt(a.nodeId) === 0 && cachedQuota?.available && !cachedQuota.error) {
+      if (cachedQuota?.available && !cachedQuota.error) {
         recordQuotaAutoAttempt(a.nodeId);
         return;
       }
@@ -26234,8 +26416,13 @@ async function start(options, win, doc, release) {
     try {
       const res = await consoleClient.refreshAcpQuota();
       if (disposed || authorized() !== a || binding.activeNodeId !== a.nodeId || request !== quotaSeq) return;
-      if (res.cooldown) notify("30\u79D2\u540E\u53EF\u518D\u6B21\u67E5\u8BE2");
-      else if (!res.ok && res.quota?.error) notify(res.quota.error);
+      if (res.cooldown) {
+        const ts = now();
+        if (ts - lastQuotaCooldownNotifyAt >= 1e3) {
+          lastQuotaCooldownNotifyAt = ts;
+          notify(formatQuotaCooldownHint(res.quota?.cooldownRemainingSec ?? ACP_QUOTA_COOLDOWN_FALLBACK_SEC));
+        }
+      } else if (!res.ok && res.quota?.error) notify(res.quota.error);
     } finally {
       if (request === quotaSeq) quotaRefreshing = false;
       if (!disposed) render();
@@ -26298,6 +26485,7 @@ async function start(options, win, doc, release) {
     }
   });
   const consoleClient = createTtConsoleClient({
+    now,
     host: {
       getNodes: () => binding.nodes,
       getActiveNodeId: () => binding.activeNodeId,
@@ -26553,6 +26741,7 @@ async function start(options, win, doc, release) {
       clearTimeout(routeInputTimer);
       routeInputTimer = void 0;
     }
+    clearPostTurnRouteTimer();
     pendingGesture = null;
     signedTurnActive = false;
     activeQuietDepth = 0;
@@ -26658,6 +26847,7 @@ async function start(options, win, doc, release) {
         clearTimeout(routeInputTimer);
         routeInputTimer = void 0;
       }
+      clearPostTurnRouteTimer();
       clearUnknownAuthRetryTimer();
       doc.removeEventListener("input", routeInput, true);
       doc.removeEventListener("change", routeInput, true);
