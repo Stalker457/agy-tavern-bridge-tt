@@ -1,5 +1,24 @@
 /* Antigravity Tavern Bridge (TauriTavern) UI — 由 esbuild 打包，零外部依赖。 */
 
+// src/shared/usage-accounting.ts
+function count(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+function resolveUsageAccounting(raw) {
+  const input = count(raw.inputTokens) + count(raw.cachedReadTokens) + count(raw.cachedWriteTokens);
+  const output = count(raw.outputTokens);
+  const thought = count(raw.thoughtTokens);
+  const total = count(raw.totalTokens);
+  const separate = thought > 0 && total > 0 && total === input + output + thought;
+  const outputWithThoughtTokens = separate ? output + thought : Math.max(output, thought);
+  return {
+    outputWithThoughtTokens,
+    visibleOutputTokens: separate ? output : Math.max(0, output - thought),
+    accountedTotalTokens: total || input + outputWithThoughtTokens
+  };
+}
+
 // src/shared/usage-dashboard.ts
 var LOCAL_NODE_ID = "local";
 var USAGE_NODE_SCOPE_ACTIVE = "__active__";
@@ -120,7 +139,7 @@ function resolveUsageNodeFilter(options) {
   return { scope: specific, activeNodeId, targetNodeId: specific };
 }
 function computeTokensPerSec(outputTokens, thoughtTokens, generationMs, elapsedMs) {
-  const numerator = nonNegativeInt(outputTokens) + nonNegativeInt(thoughtTokens);
+  const numerator = resolveUsageAccounting({ outputTokens, thoughtTokens }).outputWithThoughtTokens;
   if (numerator <= 0) return null;
   const minimumDenominatorMs = 50;
   let denominator = Number(generationMs);
@@ -234,11 +253,11 @@ function foldRecordIntoDailyArchive(archive, record3) {
     bucket = { date, ...emptyArchiveStats(), byNode: /* @__PURE__ */ Object.create(null) };
     archive.set(date, bucket);
   }
-  const total = nonNegativeInt(record3.totalTokens);
+  const total = resolveUsageAccounting(record3).accountedTotalTokens;
   const input = nonNegativeInt(record3.inputTokens);
   const cachedRead = nonNegativeInt(record3.cachedReadTokens);
   const cachedWrite = nonNegativeInt(record3.cachedWriteTokens);
-  const output = nonNegativeInt(record3.outputTokens);
+  const output = resolveUsageAccounting(record3).outputWithThoughtTokens;
   const thought = nonNegativeInt(record3.thoughtTokens);
   const hour = hourKey(ts);
   const rate = Number(record3.tokensPerSec);
@@ -246,12 +265,12 @@ function foldRecordIntoDailyArchive(archive, record3) {
   const modelKey = (typeof record3.modelId === "string" && record3.modelId.trim() ? normalizeModelId(record3.modelId) : "unknown") || "unknown";
   const chatKey = typeof record3.chatLabel === "string" && record3.chatLabel.trim() ? sanitizeChatLabel(record3.chatLabel) : UNNAMED_CHAT_LABEL;
   const foldIntoTarget = (target) => {
+    target.outputTokens = resolveUsageAccounting(target).outputWithThoughtTokens + output;
     target.calls += 1;
     target.totalTokens += total;
     target.inputTokens += input;
     target.cachedReadTokens += cachedRead;
     target.cachedWriteTokens += cachedWrite;
-    target.outputTokens += output;
     target.thoughtTokens += thought;
     if (!target.hourly) target.hourly = {};
     const hourEntry = target.hourly[hour] ?? { totalTokens: 0, calls: 0 };
@@ -338,13 +357,13 @@ function emptyLifetime() {
   return { date: LIFETIME_DATE, ...emptyArchiveStats(), byNode: /* @__PURE__ */ Object.create(null) };
 }
 function mergeStats(target, source) {
+  target.outputTokens = resolveUsageAccounting(target).outputWithThoughtTokens + resolveUsageAccounting(source).outputWithThoughtTokens;
   for (const key of [
     "calls",
     "totalTokens",
     "inputTokens",
     "cachedReadTokens",
     "cachedWriteTokens",
-    "outputTokens",
     "thoughtTokens"
   ]) target[key] += source[key];
   for (const field of ["byChat", "byModel"]) {
@@ -433,7 +452,7 @@ function accumulateTrend(buckets, granularity, records, archivedDays = []) {
     const key = granularity === "hour" ? hourKey(ts) : dayKey(ts);
     const bucket = byKey.get(key);
     if (!bucket) continue;
-    bucket.totalTokens += nonNegativeInt(record3.totalTokens);
+    bucket.totalTokens += resolveUsageAccounting(record3).accountedTotalTokens;
     bucket.calls += 1;
   }
   for (const archived of archivedDays) {
@@ -449,7 +468,7 @@ function accumulateTrend(buckets, granularity, records, archivedDays = []) {
     } else {
       const bucket = byKey.get(archived.date);
       if (!bucket) continue;
-      bucket.totalTokens += nonNegativeInt(archived.totalTokens);
+      bucket.totalTokens += resolveUsageAccounting(archived).accountedTotalTokens;
       bucket.calls += nonNegativeInt(archived.calls);
     }
   }
@@ -478,7 +497,7 @@ function accumulateRank(table, key, label, record3) {
     };
     table.set(key, item);
   }
-  item.totalTokens += nonNegativeInt(record3.totalTokens);
+  item.totalTokens += resolveUsageAccounting(record3).accountedTotalTokens;
   item.calls += 1;
   item.inputTokens += nonNegativeInt(record3.inputTokens);
   item.cachedReadTokens += nonNegativeInt(record3.cachedReadTokens);
@@ -538,10 +557,15 @@ function aggregateScopedLedger(scoped, normalizedPeriod, now, todayStart, scoped
   let cachedWriteTokens = 0;
   let outputTokens = 0;
   let thoughtTokens = 0;
+  let outputWithThoughtTokens = 0;
+  let visibleOutputTokens = 0;
   const modelTable = /* @__PURE__ */ new Map();
   const chatTable = /* @__PURE__ */ new Map();
   for (const record3 of scoped) {
-    totalTokens += nonNegativeInt(record3.totalTokens);
+    const accounting = resolveUsageAccounting(record3);
+    totalTokens += accounting.accountedTotalTokens;
+    outputWithThoughtTokens += accounting.outputWithThoughtTokens;
+    visibleOutputTokens += accounting.visibleOutputTokens;
     inputTokens += nonNegativeInt(record3.inputTokens);
     cachedReadTokens += nonNegativeInt(record3.cachedReadTokens);
     cachedWriteTokens += nonNegativeInt(record3.cachedWriteTokens);
@@ -554,7 +578,10 @@ function aggregateScopedLedger(scoped, normalizedPeriod, now, todayStart, scoped
   }
   for (const archived of scopedArchived) {
     calls += nonNegativeInt(archived.calls);
-    totalTokens += nonNegativeInt(archived.totalTokens);
+    const accounting = resolveUsageAccounting(archived);
+    totalTokens += accounting.accountedTotalTokens;
+    outputWithThoughtTokens += accounting.outputWithThoughtTokens;
+    visibleOutputTokens += accounting.visibleOutputTokens;
     inputTokens += nonNegativeInt(archived.inputTokens);
     cachedReadTokens += nonNegativeInt(archived.cachedReadTokens);
     cachedWriteTokens += nonNegativeInt(archived.cachedWriteTokens);
@@ -576,8 +603,7 @@ function aggregateScopedLedger(scoped, normalizedPeriod, now, todayStart, scoped
     }
   }
   const newInputTokens = inputTokens;
-  const outputWithThoughtTokens = outputTokens + thoughtTokens;
-  const colourDenominator = newInputTokens + cachedReadTokens + outputWithThoughtTokens;
+  const colourDenominator = totalTokens;
   const share = (part2) => colourDenominator > 0 ? round1(part2 / colourDenominator * 100) : 0;
   const skeleton = buildTrendSkeleton(
     normalizedPeriod,
@@ -602,10 +628,11 @@ function aggregateScopedLedger(scoped, normalizedPeriod, now, todayStart, scoped
     cachedWriteTokens,
     outputTokens,
     thoughtTokens,
+    visibleOutputTokens,
     outputWithThoughtTokens,
     cacheHitRate: computeCacheHitRate(inputTokens, cachedReadTokens),
     newInputPercent: share(newInputTokens),
-    cachedReadPercent: share(cachedReadTokens),
+    cachedReadPercent: share(cachedReadTokens + cachedWriteTokens),
     outputPercent: share(outputWithThoughtTokens),
     trendGranularity: skeleton.granularity,
     trend,
@@ -642,7 +669,7 @@ function buildUsageOverview(records, options = {}) {
     if (!record3) continue;
     const ts = Number(record3.ts);
     if (!Number.isFinite(ts)) continue;
-    const total = nonNegativeInt(record3.totalTokens);
+    const total = resolveUsageAccounting(record3).accountedTotalTokens;
     if (ts >= monthStart && ts <= now) {
       monthTotalTokens += total;
     }
@@ -655,7 +682,7 @@ function buildUsageOverview(records, options = {}) {
   for (const bucket of archived) {
     if (!bucket || typeof bucket.date !== "string") continue;
     if (!ARCHIVE_DATE_KEY_PATTERN.test(bucket.date)) continue;
-    const total = nonNegativeInt(bucket.totalTokens);
+    const total = resolveUsageAccounting(bucket).accountedTotalTokens;
     if (bucket.date >= monthStartKey && bucket.date <= todayKey) {
       monthTotalTokens += total;
     }
@@ -686,24 +713,30 @@ function buildUsageOverview(records, options = {}) {
   }
   let totalTokens = 0;
   let cachedReadTokens = 0;
+  let cachedWriteTokens = 0;
   let newInputTokens = 0;
   let outputTokens = 0;
   for (const record3 of scoped) {
-    totalTokens += nonNegativeInt(record3.totalTokens);
+    const accounting = resolveUsageAccounting(record3);
+    totalTokens += accounting.accountedTotalTokens;
+    cachedWriteTokens += nonNegativeInt(record3.cachedWriteTokens);
     cachedReadTokens += nonNegativeInt(record3.cachedReadTokens);
     newInputTokens += nonNegativeInt(record3.inputTokens);
-    outputTokens += nonNegativeInt(record3.outputTokens) + nonNegativeInt(record3.thoughtTokens);
+    outputTokens += accounting.outputWithThoughtTokens;
   }
   if (scope === "today" && archivedTodayBucket) {
-    totalTokens += nonNegativeInt(archivedTodayBucket.totalTokens);
+    const accounting = resolveUsageAccounting(archivedTodayBucket);
+    totalTokens += accounting.accountedTotalTokens;
+    cachedWriteTokens += nonNegativeInt(archivedTodayBucket.cachedWriteTokens);
     cachedReadTokens += nonNegativeInt(archivedTodayBucket.cachedReadTokens);
     newInputTokens += nonNegativeInt(archivedTodayBucket.inputTokens);
-    outputTokens += nonNegativeInt(archivedTodayBucket.outputTokens) + nonNegativeInt(archivedTodayBucket.thoughtTokens);
+    outputTokens += accounting.outputWithThoughtTokens;
   }
   return {
     scope,
     totalTokens,
     cachedReadTokens,
+    ...cachedWriteTokens ? { cachedWriteTokens } : {},
     newInputTokens,
     outputTokens,
     cacheHitRate: computeCacheHitRate(newInputTokens, cachedReadTokens),
@@ -839,6 +872,8 @@ function buildUsageDashboard({
     ...hasMore && last ? { nextCursor: last.ts + ":" + last.id } : {},
     records: rows.map(({ sessionRef: _private, ...record3 }) => ({
       ...record3,
+      visibleOutputTokens: resolveUsageAccounting(record3).visibleOutputTokens,
+      outcome: record3.outcome ?? "completed",
       stepNumber: index?.stepMap.get(record3.id) ?? 1,
       ...chatIndex?.chatStepMap.has(record3.id) ? {
         chatStepNumber: chatIndex.chatStepMap.get(record3.id),
@@ -1860,24 +1895,17 @@ function validateTlsCaPem(raw) {
       message: "TLS CA certificate PEM contains non-printable or non-ASCII characters."
     };
   }
-  const beginIdx = normalizedPem.indexOf(PEM_BEGIN_MARKER);
-  const endIdx = normalizedPem.indexOf(PEM_END_MARKER);
-  if (beginIdx === -1 || endIdx === -1 || beginIdx >= endIdx) {
-    return {
-      ok: false,
-      code: "PAIRING_URI_INVALID_CA_PEM",
-      message: "TLS CA certificate must contain valid BEGIN/END CERTIFICATE PEM markers in order."
-    };
+  if (/PRIVATE\s+KEY/i.test(normalizedPem)) {
+    return { ok: false, code: "PAIRING_URI_INVALID_CA_PEM", message: "TLS CA must not contain a private key." };
   }
-  const bodyBetween = normalizedPem.slice(beginIdx + PEM_BEGIN_MARKER.length, endIdx).trim();
-  if (!bodyBetween) {
-    return {
-      ok: false,
-      code: "PAIRING_URI_INVALID_CA_PEM",
-      message: "TLS CA certificate PEM body is empty."
-    };
+  const blocks = normalizedPem.match(/-----BEGIN CERTIFICATE-----[A-Za-z0-9+/ \n]+={0,2}[ \n]*-----END CERTIFICATE-----/g) ?? [];
+  if (!blocks.length || blocks.length !== normalizedPem.split(PEM_BEGIN_MARKER).length - 1 || blocks.length !== normalizedPem.split(PEM_END_MARKER).length - 1 || blocks.some((block) => {
+    const body = block.slice(PEM_BEGIN_MARKER.length, -PEM_END_MARKER.length).replace(/\s/g, "");
+    return !body || body.length % 4 !== 0;
+  })) {
+    return { ok: false, code: "PAIRING_URI_INVALID_CA_PEM", message: "Invalid TLS CA certificate PEM block." };
   }
-  return { ok: true, normalizedPem };
+  return { ok: true, normalizedPem: blocks.join("\n") };
 }
 function decodeRemoteNodePairingUri(rawUri) {
   if (typeof rawUri !== "string") {
@@ -2930,6 +2958,87 @@ function applyRawEdits(config, rawInputs) {
   };
 }
 
+// src/shared/prompt-profile.ts
+var NODE_PROMPT_PROFILE_VERSION = 1;
+function isAcpPromptProfileTier(raw) {
+  return raw === "official_default" || raw === "narrative" || raw === "exclude_default";
+}
+function isPromptProfileDegradedReason(raw) {
+  return raw === "custom_args" || raw === "agent_flag_unsupported" || raw === "legacy_node" || raw === "direct_manager";
+}
+function defaultNodePromptProfileRecord(now = 0) {
+  return {
+    version: NODE_PROMPT_PROFILE_VERSION,
+    tier: "official_default",
+    riskUnlocked: false,
+    excludeDefaultConfirmed: false,
+    riskAcknowledgedAt: null,
+    revision: 0,
+    updatedAt: Number.isFinite(now) && now > 0 ? Math.trunc(now) : 0
+  };
+}
+function normalizeNodePromptProfileRecord(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaultNodePromptProfileRecord();
+  }
+  const obj = raw;
+  const rawTier = isAcpPromptProfileTier(obj.tier) ? obj.tier : "official_default";
+  const riskUnlocked = obj.riskUnlocked === true;
+  const excludeDefaultConfirmed = rawTier === "exclude_default" && riskUnlocked && obj.excludeDefaultConfirmed === true;
+  const tier = rawTier === "exclude_default" && !excludeDefaultConfirmed ? "official_default" : rawTier;
+  const riskAcknowledgedAt = riskUnlocked && typeof obj.riskAcknowledgedAt === "string" && obj.riskAcknowledgedAt.trim() ? obj.riskAcknowledgedAt.trim().slice(0, 64) : null;
+  const revNum = Number(obj.revision);
+  const revision = Number.isSafeInteger(revNum) && revNum >= 0 ? revNum : 0;
+  const updatedNum = Number(obj.updatedAt);
+  const updatedAt = Number.isFinite(updatedNum) && updatedNum > 0 ? Math.trunc(updatedNum) : 0;
+  return {
+    version: NODE_PROMPT_PROFILE_VERSION,
+    tier,
+    riskUnlocked,
+    excludeDefaultConfirmed,
+    riskAcknowledgedAt,
+    revision,
+    updatedAt
+  };
+}
+function buildLegacyNodePromptProfileSnapshot(nodeId) {
+  return {
+    supported: false,
+    writable: false,
+    ...nodeId ? { nodeId } : {},
+    tier: "official_default",
+    effectiveTier: "narrative",
+    riskUnlocked: false,
+    excludeDefaultConfirmed: false,
+    riskAcknowledgedAt: null,
+    revision: 0,
+    updatedAt: 0,
+    degradedReason: "legacy_node"
+  };
+}
+function normalizeNodePromptProfileSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw;
+  const supported = obj.supported === true;
+  const writable = supported && obj.writable !== false;
+  const record3 = normalizeNodePromptProfileRecord(obj);
+  const degradedReason = isPromptProfileDegradedReason(obj.degradedReason) ? obj.degradedReason : null;
+  const effectiveTier = isAcpPromptProfileTier(obj.effectiveTier) ? obj.effectiveTier : supported ? record3.tier : "narrative";
+  return {
+    supported,
+    writable,
+    ...typeof obj.nodeId === "string" && obj.nodeId.trim() ? { nodeId: obj.nodeId.trim() } : {},
+    tier: record3.tier,
+    effectiveTier,
+    riskUnlocked: record3.riskUnlocked,
+    excludeDefaultConfirmed: record3.excludeDefaultConfirmed,
+    riskAcknowledgedAt: record3.riskAcknowledgedAt,
+    revision: record3.revision,
+    updatedAt: record3.updatedAt,
+    degradedReason
+  };
+}
+
 // src/shared/ui/acp-normalizers.ts
 var ACP_SESSION_POLICIES = Object.freeze([
   "sticky",
@@ -3183,6 +3292,23 @@ function safeNonNegativeInt(value) {
   if (!Number.isFinite(numeric) || numeric <= 0) return 0;
   return Math.trunc(numeric);
 }
+function normalizeAcpContextBreakdown(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value;
+  const prefixSystemTokens = safeNonNegativeInt(raw.prefixSystemTokens);
+  const inlineSystemTokens = safeNonNegativeInt(raw.inlineSystemTokens);
+  const userTokens = safeNonNegativeInt(raw.userTokens);
+  const assistantTokens = safeNonNegativeInt(raw.assistantTokens);
+  const frameworkOverheadTokens = safeNonNegativeInt(raw.frameworkOverheadTokens);
+  return {
+    prefixSystemTokens,
+    inlineSystemTokens,
+    userTokens,
+    assistantTokens,
+    frameworkOverheadTokens,
+    estimated: raw.estimated !== false
+  };
+}
 function createEmptyAcpAuthStatus() {
   return {
     ok: false,
@@ -3227,7 +3353,7 @@ function normalizeAcpLogCategory(value) {
 function normalizeAcpLogMeta(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const result = {};
-  let count = 0;
+  let count2 = 0;
   for (const [key, raw] of Object.entries(value)) {
     const name = String(key).trim();
     if (!name) continue;
@@ -3241,9 +3367,9 @@ function normalizeAcpLogMeta(value) {
     } else {
       continue;
     }
-    count += 1;
+    count2 += 1;
   }
-  return count > 0 ? result : null;
+  return count2 > 0 ? result : null;
 }
 function normalizeAcpDiagnosticLogEntry(value, index = 0) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -3315,6 +3441,29 @@ function formatQuotaCooldownHint(seconds, fallbackSec = 30) {
   const sec = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.ceil(raw)) : fb;
   return `${sec}\u79D2\u540E\u53EF\u518D\u6B21\u67E5\u8BE2`;
 }
+function normalizeLanAccess(raw) {
+  const { managedBy, restartMode } = raw;
+  return {
+    ok: raw.ok === true,
+    supported: raw.supported === true,
+    enabled: raw.enabled === true,
+    hasPassword: raw.hasPassword === true,
+    username: typeof raw.username === "string" && raw.username.trim() || "user",
+    host: typeof raw.host === "string" ? raw.host : "",
+    port: Number(raw.port) || 0,
+    lanUrls: Array.isArray(raw.lanUrls) ? raw.lanUrls.filter((v) => typeof v === "string") : [],
+    loopbackClient: raw.loopbackClient !== false,
+    allowNoPassword: raw.allowNoPassword !== false,
+    managedBy: managedBy === "launcher" || managedBy === "direct" || managedBy === "docker" || managedBy === "unknown" ? managedBy : void 0,
+    restartMode: restartMode === "automatic" || restartMode === "manual" || restartMode === "external" ? restartMode : void 0,
+    readable: typeof raw.readable === "boolean" ? raw.readable : void 0,
+    writable: typeof raw.writable === "boolean" ? raw.writable : void 0,
+    requiresManualRestart: raw.requiresManualRestart === true,
+    restarting: raw.restarting === true,
+    message: typeof raw.message === "string" ? raw.message : void 0,
+    error: typeof raw.error === "string" ? raw.error : void 0
+  };
+}
 
 // src/shared/ui/acp-constants.ts
 var ENGINE_MODE_CONFIRM_NOTICE_TEXT = "\u5207\u81F3 ACP \u6A21\u5F0F\u53EF\u5168\u7AEF\u76F4\u804A\u4E0E\u771F\u6D41\u5F0F\u8F93\u51FA\uFF1B\u4EC5\u9650\u4E2A\u4EBA\u81EA\u7528\uFF0C\u5DF2\u81EA\u52A8\u62E6\u622A\u540E\u53F0\u6269\u5C55\u4E0E\u5DE5\u5177\u8C03\u7528\uFF0C\u968F\u65F6\u53EF\u5207\u56DE\u5B89\u5168\u6A21\u5F0F\u3002";
@@ -3347,8 +3496,8 @@ function computeAcpCacheHit(usage) {
 }
 
 // src/shared/version.ts
-var AGY_PLUGIN_VERSION = "0.0.8" ? "0.0.8" : "0.0.0-dev";
-var PLUGIN_COMMIT = true ? "30bf85e".trim() : "";
+var AGY_PLUGIN_VERSION = "0.0.9" ? "0.0.9" : "0.0.0-dev";
+var PLUGIN_COMMIT = true ? "65b7255".trim() : "";
 
 // src/shared/ui/preset-reader.ts
 var ST_DUMMY_CHARACTER_ID2 = 100001;
@@ -3654,7 +3803,9 @@ var CONSOLE_NODES_EXPORT_PAIRING_TEXT = "\u5BFC\u51FA\u914D\u5BF9\u4E32";
 var CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT = "\u786E\u8BA4\u5BFC\u51FA";
 var CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT = "\u5BFC\u51FA\u4E2D\u2026";
 var CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT = "\u5DF2\u590D\u5236\u914D\u5BF9\u4E32\uFF08\u542B\u8282\u70B9\u5BC6\u94A5\uFF0C\u8BF7\u52FF\u8F6C\u53D1\u7ED9\u4ED6\u4EBA\uFF09";
+var CONSOLE_NODES_EXPORT_PAIRING_COPIED_LOOPBACK_TEXT = "\u5DF2\u590D\u5236\u672C\u673A\u914D\u5BF9\u4E32\uFF08\u542B\u8282\u70B9\u5BC6\u94A5\uFF0C\u8BF7\u52FF\u8F6C\u53D1\u7ED9\u4ED6\u4EBA\uFF1B\u5F53\u524D\u8282\u70B9\u4EC5\u76D1\u542C\u672C\u673A\uFF0C\u4F9B\u624B\u673A\u6216\u5176\u4ED6\u8BBE\u5907\u8FDE\u63A5\u8BF7\u6539\u4E3A\u5C40\u57DF\u7F51\u6216 VPN \u76D1\u542C\uFF09";
 var CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_HINT = "\u5F53\u524D\u6D4F\u89C8\u5668\u9650\u5236\u81EA\u52A8\u590D\u5236\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u914D\u5BF9\u4E32\uFF08\u542B\u8282\u70B9\u5BC6\u94A5\uFF0C\u8BF7\u52FF\u8F6C\u53D1\u7ED9\u4ED6\u4EBA\uFF09";
+var CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_LOOPBACK_HINT = "\u5F53\u524D\u6D4F\u89C8\u5668\u9650\u5236\u81EA\u52A8\u590D\u5236\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u672C\u673A\u914D\u5BF9\u4E32\uFF08\u542B\u8282\u70B9\u5BC6\u94A5\uFF0C\u8BF7\u52FF\u8F6C\u53D1\u7ED9\u4ED6\u4EBA\uFF1B\u5F53\u524D\u8282\u70B9\u4EC5\u76D1\u542C\u672C\u673A\uFF0C\u5916\u673A\u8FDE\u63A5\u8BF7\u6539\u4E3A\u5C40\u57DF\u7F51\u6216 VPN \u76D1\u542C\uFF09";
 var CONSOLE_NODES_EXPORT_PAIRING_HIDE_TEXT = "\u9690\u85CF";
 var CONSOLE_NODES_EXPORT_PAIRING_FAILED_TEXT = "\u5BFC\u51FA\u914D\u5BF9\u4E32\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
 var DEFAULT_CONSOLE_TAB = "control";
@@ -3867,7 +4018,8 @@ var PROMPT_INFO_KEYS = Object.freeze([
   "agents",
   "systemPrompt",
   "tail",
-  "toolPrompts"
+  "toolPrompts",
+  "builtinProfile"
 ]);
 var CONSOLE_PROMPTS_INFO_DOCS = Object.freeze({
   agents: Object.freeze([
@@ -3889,6 +4041,14 @@ var CONSOLE_PROMPTS_INFO_DOCS = Object.freeze({
     "2. \u5F00\u542F\u300CSKILL.md \u683C\u5F0F\u5C01\u88C5\u300D\uFF1A\u843D\u76D8\u4E3A\u5E26\u6807\u51C6 YAML \u5934\u7684 SKILL.md\uFF0C\u8BFB\u540E\u9075\u4ECE\u5EA6\u66F4\u9AD8\uFF1B\u4ECD\u652F\u6301\u5355\u5BF9\u8BDD\u9694\u79BB\u4E0E\u5B8F\u5C55\u5F00\uFF0C\u96F6\u4E32\u53F0\u3002",
     "3. \u5F00\u542F\u300C\u6CE8\u518C\u4E3A\u539F\u751F Skill\u300D\uFF1A\u5199\u5165 .agents/skills/ \u7531\u5BBF\u4E3B\u539F\u751F\u53D1\u73B0\uFF0C\u89E6\u53D1\u7387\u4E0E\u9075\u4ECE\u5EA6\u6700\u9AD8\uFF0C\u4EC5\u5728 AGENTS.md \u5360\u56FA\u5B9A\u6781\u5C11\u6388\u6743\u5B57\u8282\uFF08\u4E0D\u5217\u76EE\u5F55\uFF09\uFF1B\u4EE3\u4EF7\u4E3A\u5168\u5DE5\u4F5C\u533A\u5171\u4EAB\uFF0C\u6539\u52A8\u9700\u6362\u65B0\u4F1A\u8BDD\u751F\u6548\u3002",
     "\u6CE8\u610F\uFF1A\u8BF7\u52FF\u5C06\u6BCF\u8F6E\u9AD8\u9891\u53D8\u52A8\u7684\u5B9E\u65F6\u72B6\u6001\u53D8\u91CF\u653E\u8FDB\u5927\u6761\u76EE\uFF0C\u4EE5\u514D\u53CD\u590D\u91CD\u8BFB\u589E\u52A0\u4E0A\u4E0B\u6587\u8D1F\u62C5\uFF1B\u5DF2\u4ECE\u9884\u8BBE\u5BFC\u5165\u7684\u6761\u76EE\u8BF7\u5728\u9152\u9986\u539F\u9884\u8BBE\u4E2D\u81EA\u884C\u5173\u95ED\u5BF9\u5E94\u5F00\u5173\u3002"
+  ]),
+  builtinProfile: Object.freeze([
+    "\u8FD9\u91CC\u63A7\u5236 Antigravity \u5B98\u65B9\u5E95\u5C42\u81EA\u5E26\u7684\u7CFB\u7EDF\u63D0\u793A\u8BCD\u4E0E\u5DE5\u5177\u6E05\u5355\uFF0C\u5B83\u72EC\u7ACB\u4E8E\u4F60\u5728\u300C\u63D0\u793A\u8BCD\u7F16\u8F91\u5668\u300D\u91CC\u5199\u7684\u9152\u9986\u4EBA\u8BBE\u3001\u4E16\u754C\u4E66\u4E0E\u89C4\u5219\u3002",
+    "\u4E3A\u4EC0\u4E48\u6709\u4EBA\u4F1A\u60F3\u7CBE\u7B80\u6216\u79FB\u9664\u5B98\u65B9\u7CFB\u7EDF\u63D0\u793A\u8BCD\uFF1A",
+    "1. \u8D77\u6B65\u4E0A\u4E0B\u6587\u504F\u5927\uFF1A\u5B8C\u6574\u5B98\u65B9\u63D0\u793A\u8BCD\u4E0E\u5DE5\u5177\u58F0\u660E\u9996\u8F6E\u7EA6\u5360 11,410 tokens\uFF08\u591A\u8F6E\u53EF\u8D70\u524D\u7F00\u7F13\u5B58\uFF0C\u4F46\u8D77\u6B65\u5360\u7528\u4ECD\u8F83\u9AD8\uFF09\u3002",
+    "2. \u53EF\u80FD\u5F71\u54CD\u6587\u98CE\u4E0E\u4EE3\u5165\uFF1A\u5B98\u65B9\u7CFB\u7EDF\u63D0\u793A\u8BCD\u9762\u5411\u4EE3\u7801\u52A9\u624B\uFF0C\u90E8\u5206\u7528\u6237\u53CD\u9988\u5176\u504F\u5DE5\u7A0B\u53E3\u543B\uFF0C\u5076\u5C14\u4F1A\u5E72\u6270\u53D9\u4E8B\u6587\u98CE\u6216\u89D2\u8272\u626E\u6F14\u53D1\u6325\u3002",
+    "3. \u591A\u4F59\u5DE5\u5177\u58F0\u660E\uFF1A\u7EAF\u5BF9\u8BDD\u573A\u666F\u7528\u4E0D\u4E0A\u7F16\u7A0B\u7C7B\u5185\u7F6E\u5DE5\u5177\uFF08\u867D\u7136\u672C\u5730\u5DF2\u505A\u5DE5\u5177\u62E6\u622A\uFF0C\u4F46\u58F0\u660E\u672C\u8EAB\u4ECD\u5360\u9996\u8F6E\u8F93\u5165\uFF09\u3002",
+    "\u6CE8\u610F\uFF1A\u7CBE\u7B80\u6216\u79FB\u9664\u5B98\u65B9\u5185\u7F6E\u63D0\u793A\u8BCD\u4F1A\u504F\u79BB\u5B98\u65B9\u5BA2\u6237\u7AEF\u7279\u5F81\uFF0C\u793E\u533A\u5DF2\u6709\u8FC7\u5EA6\u5265\u79BB\u540E\u77ED\u65F6\u95F4\u89E6\u53D1\u8D26\u53F7\u5C01\u7981\u7684\u53CD\u9988\u3002\u4E0D\u61C2\u522B\u52A8\uFF0C\u4FDD\u6301\u9ED8\u8BA4\u8BBE\u7F6E\uFF08\u7B2C\u4E00\u6863\uFF09\u6700\u5B89\u5168\u3002\u672C\u8BBE\u7F6E\u6309\u8282\u70B9\u4FDD\u5B58\u5E76\u540C\u6B65\u7ED9\u8FDE\u63A5\u6B64\u8282\u70B9\u7684\u5168\u90E8 ST \u4E0E TT \u5BA2\u6237\u7AEF\u3002"
   ])
 });
 var CONSOLE_PROMPTS_INFO_ICON_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25" /><path d="M8 7.25v3.5" /><circle cx="8" cy="4.75" r="0.65" fill="currentColor" stroke="none" /></svg>';
@@ -3977,9 +4137,9 @@ var CONSOLE_PROMPTS_SCOPE_ENABLED_NOTICE = "\u5DF2\u4E3A\u6B64\u5BF9\u8BDD\u5F00
 var CONSOLE_PROMPTS_SCOPE_RESET_NOTICE = "\u5DF2\u6062\u590D\u8DDF\u968F\u5168\u5C40\u9ED8\u8BA4";
 var CONSOLE_PROMPTS_SCOPE_FAILED_TEXT = "\u5207\u6362\u5BF9\u8BDD\u5B9A\u5236\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
 function formatPromptRawBannerText(strayCount, unrecognizedBytes) {
-  const count = Number.isFinite(strayCount) && strayCount > 0 ? Math.trunc(strayCount) : 0;
+  const count2 = Number.isFinite(strayCount) && strayCount > 0 ? Math.trunc(strayCount) : 0;
   const bytes = Number.isFinite(unrecognizedBytes) && unrecognizedBytes > 0 ? Math.trunc(unrecognizedBytes) : 0;
-  return "\u5B58\u5728\u7F16\u8F91\u5668\u672A\u80FD\u8BC6\u522B\u7684\u63D0\u793A\u8BCD\uFF08" + count.toLocaleString("en-US") + " \u5904 \xB7 " + bytes.toLocaleString("en-US") + " B\uFF09\uFF0C\u5C06\u6309 Raw \u539F\u6837\u53D1\u7ED9\u6A21\u578B";
+  return "\u5B58\u5728\u7F16\u8F91\u5668\u672A\u80FD\u8BC6\u522B\u7684\u63D0\u793A\u8BCD\uFF08" + count2.toLocaleString("en-US") + " \u5904 \xB7 " + bytes.toLocaleString("en-US") + " B\uFF09\uFF0C\u5C06\u6309 Raw \u539F\u6837\u53D1\u7ED9\u6A21\u578B";
 }
 var CONSOLE_PROMPTS_DIALOG_ADD_TITLE = "\u6DFB\u52A0\u6761\u76EE";
 var CONSOLE_PROMPTS_DIALOG_EDIT_TITLE = "\u7F16\u8F91\u6761\u76EE";
@@ -4036,6 +4196,8 @@ var CONSOLE_PROMPTS_ACTIONS = Object.freeze({
   passthroughJump: "prompt-layer-passthrough-jump",
   passthroughConfirm: "prompt-layer-passthrough-confirm",
   retry: "prompt-layer-retry",
+  subTab: "prompt-sub-tab",
+  builtinInfo: "prompt-builtin-info",
   toolReadPreset: "prompt-layer-tool-read-preset",
   toolImportJson: "prompt-layer-tool-import-json",
   toolAddCustom: "prompt-layer-tool-add-custom",
@@ -4372,7 +4534,7 @@ function cacheHitRateLevel(value) {
   return "normal";
 }
 function formatRecordBreakdown(record3) {
-  return formatCompactTokenCount(record3?.contextUsed ?? 0) + " / " + formatCompactTokenCount(record3?.thoughtTokens ?? 0) + " / " + formatCompactTokenCount(record3?.outputTokens ?? 0);
+  return formatCompactTokenCount(record3?.contextUsed ?? 0) + " / " + formatCompactTokenCount(record3?.thoughtTokens ?? 0) + " / " + formatCompactTokenCount(record3?.visibleOutputTokens ?? resolveUsageAccounting(record3 ?? {}).visibleOutputTokens);
 }
 function sortRankItems(items, sort) {
   const value = (item) => {
@@ -4646,7 +4808,6 @@ function createConsoleModal(options = {}) {
   const {
     localNode = true,
     engineModeSwitch = true,
-    lanAccess: allowLanAccess = true,
     pairingExport = true,
     customCertificate = true,
     nodeSaveMode = "save"
@@ -4733,6 +4894,7 @@ function createConsoleModal(options = {}) {
   let advancedGroup = "nodes";
   let nodesLoaded = false;
   let nodesLoading = false;
+  let nodesRefreshPending = false;
   let activeNodeId = options.activeNodeId === "" || !localNode && options.activeNodeId === LOCAL_NODE_ID2 ? "" : String(options.activeNodeId ?? "").trim() || (localNode ? LOCAL_NODE_ID2 : "");
   let activeNodeName = String(options.activeNodeName ?? "").trim() || (activeNodeId ? localNode ? "\u672C\u5730\u8282\u70B9" : activeNodeId : "\u672A\u9009\u62E9\u8282\u70B9");
   let activeNodeType = options.activeNodeType === "remote" ? "remote" : "local";
@@ -4744,6 +4906,7 @@ function createConsoleModal(options = {}) {
   let dockerRemoteOnly = options.dockerRemoteOnly === true;
   let multiUserUnsupported = options.multiUserUnsupported === true;
   let localAccountEmail = "";
+  let localNodeState;
   let remoteNodes = [];
   let remoteNodeCountHint = Math.max(0, Math.trunc(Number(options.remoteNodeCount) || 0));
   let usageNodeScope = readUsageNodeScopeFromStorage();
@@ -4782,6 +4945,9 @@ function createConsoleModal(options = {}) {
   let engineMode = options.engineMode === "acp" ? "acp" : "safe";
   let lockedByEnv = options.lockedByEnv === true;
   let canRestartService = options.canRestartService === true;
+  const allowLanAccess = () => options.capabilities?.lanAccess !== false;
+  const lanTarget = () => allowLanAccess() ? options.lanAccessNode?.() ?? "local" : null;
+  let lanNode = lanTarget();
   let lanAccess = null;
   let lanAccessLoading = false;
   let lanAccessBusy = false;
@@ -4859,6 +5025,7 @@ function createConsoleModal(options = {}) {
   let authStatusLoadToken = 0;
   const isAuthActionPending = () => authStarting || authSubmitting || authReconnecting || authLoggingOut;
   const isRefreshBlocked = () => isAuthActionPending() || accountRefreshing || quotaBusy || authStatus.state === "waiting_code";
+  const isQuotaRefreshBlocked = () => isRefreshBlocked() || client?.supportsQuotaRefresh?.() === false;
   const beginAuthAction = () => {
     ++authStatusLoadToken;
     ++accountRefreshToken;
@@ -4957,6 +5124,7 @@ function createConsoleModal(options = {}) {
   let promptLoadError = "";
   let promptSaving = false;
   let promptNotice = null;
+  let promptsSubTab = "editor";
   let promptView = "blocks";
   let promptRawTakeover = false;
   let promptRawBase = {
@@ -4972,6 +5140,17 @@ function createConsoleModal(options = {}) {
   let promptRawNotice = null;
   let promptGuardVisible = false;
   let promptGuardrailText = "";
+  let promptGuardrailTextKnown = false;
+  let nodePromptProfile = options.nodePromptProfile ? normalizeNodePromptProfileSnapshot(options.nodePromptProfile) : null;
+  let nodePromptProfileLoading = false;
+  let nodePromptProfileSaving = false;
+  let nodePromptProfileError = "";
+  let nodePromptProfileNotice = null;
+  let nodePromptProfileSilentInFlight = false;
+  let nodePromptProfileLoadSeq = 0;
+  let nodePromptProfileSaveSeq = 0;
+  let nodePromptProfileRefreshTimer = null;
+  let nodePromptProfileDialog = null;
   let promptSysDirty = false;
   let promptRefreshing = false;
   let promptTailPending = false;
@@ -5612,7 +5791,7 @@ function createConsoleModal(options = {}) {
     }
   };
   const refreshQuota = async () => {
-    if (disposed || !client || isRefreshBlocked()) return;
+    if (disposed || !client || isQuotaRefreshBlocked()) return;
     if (remainingCooldownSec() > 0) {
       showQuotaCooldownHint();
       return;
@@ -5626,7 +5805,7 @@ function createConsoleModal(options = {}) {
     render();
     try {
       const response = await client.refreshAcpQuota();
-      if (!isCurrent()) return;
+      if (!isCurrent() || client.supportsQuotaRefresh?.() === false) return;
       quota = response.quota;
       syncQuotaCooldown(response.quota.cooldownRemainingSec);
       const previousLabel = accountLabel;
@@ -5748,7 +5927,7 @@ function createConsoleModal(options = {}) {
       syncNodeContext(previous);
     }
     if (typeof status.activeNodeName === "string" && status.activeNodeName.trim()) {
-      activeNodeName = status.activeNodeName.trim();
+      activeNodeName = activeNodeId === LOCAL_NODE_ID2 && localNodeState?.config.name || status.activeNodeName.trim();
     }
     if (status.activeNodeType === "local" || status.activeNodeType === "remote") {
       activeNodeType = status.activeNodeType;
@@ -6346,7 +6525,7 @@ function createConsoleModal(options = {}) {
     if (localNode && !statusLoaded && client?.getSystemUpdateStatus) void runUpdateAction(LOCAL_NODE_ID2, "status");
     nodesNotice = null;
     render({ resetScroll: true });
-    if (!nodesLoaded) void loadNodes();
+    void loadNodes();
   };
   const renderAuthCard = () => {
     const card = createNode(doc, "section", "agy-console-card agy-console-auth-card");
@@ -6505,7 +6684,7 @@ function createConsoleModal(options = {}) {
     quotaRefresh.dataset.agyAction = CONSOLE_ACCOUNT_QUOTA_REFRESH_ACTION;
     quotaRefresh.title = CONSOLE_ACCOUNT_QUOTA_REFRESH_TOOLTIP;
     quotaRefresh.setAttribute("aria-label", CONSOLE_ACCOUNT_QUOTA_REFRESH_TOOLTIP);
-    quotaRefresh.disabled = isRefreshBlocked();
+    quotaRefresh.disabled = isQuotaRefreshBlocked();
     quotaRefresh.addEventListener("click", () => {
       void refreshQuota();
     });
@@ -6705,11 +6884,14 @@ function createConsoleModal(options = {}) {
       ...quotaRefreshButtons,
       ...accountQuotaRefreshButtons
     ];
+    const unsupported = client?.supportsQuotaRefresh?.() === false;
     for (const button of all) {
-      button.disabled = isRefreshBlocked();
+      button.disabled = unsupported || isRefreshBlocked();
       button.dataset.busy = quotaBusy ? "true" : "false";
       button.textContent = quotaBusy ? CONSOLE_QUOTA_BUSY_TEXT : CONSOLE_QUOTA_REFRESH_TEXT;
-      if (accountQuotaRefreshButtons.includes(button)) {
+      if (unsupported) {
+        button.title = "\u8BF7\u5728 ST \u5BBF\u4E3B\u7AEF\u5237\u65B0\u989D\u5EA6\u3002";
+      } else if (accountQuotaRefreshButtons.includes(button)) {
         button.title = quotaBusy ? CONSOLE_ACCOUNT_QUOTA_BUSY_TOOLTIP : CONSOLE_ACCOUNT_QUOTA_REFRESH_TOOLTIP;
       } else {
         button.title = quotaBusy ? CONSOLE_QUOTA_BUSY_TEXT : CONSOLE_QUOTA_REFRESH_TEXT;
@@ -6763,7 +6945,7 @@ function createConsoleModal(options = {}) {
       quotaBusy ? CONSOLE_QUOTA_BUSY_TEXT : CONSOLE_QUOTA_REFRESH_TEXT
     );
     refresh.dataset.agyAction = "quota-refresh";
-    refresh.disabled = isRefreshBlocked();
+    refresh.disabled = isQuotaRefreshBlocked();
     refresh.title = CONSOLE_QUOTA_REFRESH_TEXT;
     refresh.addEventListener("click", () => {
       void refreshQuota();
@@ -6839,7 +7021,7 @@ function createConsoleModal(options = {}) {
     activeOpt.disabled = !localNode && !activeNodeId;
     select.append(activeOpt);
     if (localNode) {
-      const localOpt = createNode(doc, "option", void 0, "\u672C\u5730\u8282\u70B9");
+      const localOpt = createNode(doc, "option", void 0, localNodeState?.config.name || "\u672C\u5730\u8282\u70B9");
       localOpt.value = LOCAL_NODE_ID2;
       select.append(localOpt);
     }
@@ -6896,7 +7078,7 @@ function createConsoleModal(options = {}) {
     content.append(hero);
     const bar = createNode(doc, "div", "agy-console-composite");
     const segments = [
-      [summary.cachedReadPercent, "agy-console-composite-cached", "\u7F13\u5B58\u8BFB\u53D6"],
+      [summary.cachedReadPercent, "agy-console-composite-cached", summary.cachedWriteTokens ? "\u7F13\u5B58\u8BFB\u5199" : "\u7F13\u5B58\u8BFB\u53D6"],
       [summary.newInputPercent, "agy-console-composite-new", "\u672A\u7F13\u5B58\u8F93\u5165"],
       [summary.outputPercent, "agy-console-composite-output", "\u8F93\u51FA"]
     ];
@@ -6936,6 +7118,9 @@ function createConsoleModal(options = {}) {
       metricCell("\u672A\u7F13\u5B58\u8F93\u5165", formatCompactTokenCount(summary.newInputTokens), " toks"),
       metricCell("\u8F93\u51FA\uFF08\u542B\u601D\u8003\uFF09", formatCompactTokenCount(summary.outputWithThoughtTokens), " toks")
     );
+    if (summary.cachedWriteTokens) {
+      splitGrid.append(metricCell("\u7F13\u5B58\u5199\u5165", formatCompactTokenCount(summary.cachedWriteTokens), " toks"));
+    }
     content.append(splitGrid);
     const metaGrid = createNode(doc, "div", "agy-console-metric-grid");
     metaGrid.append(
@@ -7102,7 +7287,7 @@ function createConsoleModal(options = {}) {
     const allTotal = detailsDashboard?.totalRecordCount;
     const pagedTotal = typeof periodTotal === "number" && Number.isFinite(periodTotal) ? periodTotal : typeof allTotal === "number" && Number.isFinite(allTotal) ? allTotal : records.length;
     const total = paged ? pagedTotal : records.length;
-    const count = paged ? detailsDashboard.filteredRecordCount ?? filtered.length : filtered.length;
+    const count2 = paged ? detailsDashboard.filteredRecordCount ?? filtered.length : filtered.length;
     const toolsBar = createNode(doc, "div", "agy-console-details-bar");
     const filterLabel = createNode(
       doc,
@@ -7149,7 +7334,7 @@ function createConsoleModal(options = {}) {
       doc,
       "span",
       "agy-console-details-count",
-      detailsChatFilter ? "\u663E\u793A " + count + " / " + total + " \u6761" : "\u5171 " + total + " \u6761"
+      detailsChatFilter ? "\u663E\u793A " + count2 + " / " + total + " \u6761" : "\u5171 " + total + " \u6761"
     );
     toolsBar.append(filterLabel, select, renderDetailsPeriodSwitcher(), countText);
     if (detailsChatFilter && !archiveBusy && !detailsLoading && client?.archiveAcpUsageChats && (filtered.length || options2.some((item) => item.key === detailsChatFilter))) {
@@ -7271,6 +7456,11 @@ function createConsoleModal(options = {}) {
         createNode(doc, "span", "agy-console-step-id", "#" + String(displayStep)),
         createNode(doc, "span", "agy-console-step-time", formatClockTime(record3.ts))
       );
+      if (record3.outcome === "cancelled" || record3.outcome === "disconnected") {
+        const tag2 = createNode(doc, "span", "agy-console-step-time", "\u5DF2\u4E2D\u65AD");
+        tag2.title = record3.usageMissing ? "\u5DF2\u4E2D\u65AD\uFF0C\u672A\u6536\u5230\u7528\u91CF" : "\u5DF2\u4E2D\u65AD";
+        stepCell.append(tag2);
+      }
       const chatLabel = String(record3.chatLabel ?? "").trim();
       const chatCell = createNode(doc, "td", "agy-console-chat");
       const chatText = createNode(
@@ -7279,7 +7469,7 @@ function createConsoleModal(options = {}) {
         "agy-console-chat-text",
         chatLabel || "--"
       );
-      const recordNodeName = String(record3.nodeName ?? "").trim() || (recordNodeId === LOCAL_NODE_ID2 ? "\u672C\u5730\u8282\u70B9" : recordNodeId ? remoteNodes.find((item) => item.id === recordNodeId)?.name || recordNodeId : "");
+      const recordNodeName = String(record3.nodeName ?? "").trim() || (recordNodeId === LOCAL_NODE_ID2 ? localNodeState?.config.name || "\u672C\u5730\u8282\u70B9" : recordNodeId ? remoteNodes.find((item) => item.id === recordNodeId)?.name || recordNodeId : "");
       const showNodeTag = Boolean(recordNodeName) && (remoteNodes.length > 0 || recordNodeId !== "" && recordNodeId !== LOCAL_NODE_ID2);
       const fullChatTitle = showNodeTag ? (chatLabel ? chatLabel + " \xB7 " : "") + "\u8282\u70B9\uFF1A" + recordNodeName : chatLabel;
       chatText.title = fullChatTitle;
@@ -7653,14 +7843,15 @@ function createConsoleModal(options = {}) {
     return card;
   };
   const loadLanAccessStatus = async () => {
-    if (!allowLanAccess) return;
+    if (!allowLanAccess()) return;
     if (disposed || lanAccessLoading) return;
     const fetcher = typeof options.fetchLanAccessStatus === "function" ? options.fetchLanAccessStatus : typeof client?.getLanAccessStatus === "function" ? () => client.getLanAccessStatus() : null;
     if (!fetcher) return;
+    const target = lanTarget();
     lanAccessLoading = true;
     try {
       const result = await fetcher();
-      if (disposed) return;
+      if (disposed || target !== lanTarget()) return;
       if (result && typeof result === "object") {
         lanAccess = result;
         if (lanWizardMode === "closed" && result.username) {
@@ -7670,17 +7861,20 @@ function createConsoleModal(options = {}) {
     } catch {
     } finally {
       lanAccessLoading = false;
+      if (target !== lanTarget()) void loadLanAccessStatus();
       if (!disposed && opened && activeTab === "control") render();
     }
   };
   const submitLanAccess = async (payload) => {
-    if (disposed || !allowLanAccess || lanAccessBusy || restarting) return;
+    if (disposed || !allowLanAccess() || lanAccessBusy || restarting) return;
     const updater = typeof options.updateLanAccess === "function" ? options.updateLanAccess : typeof client?.setLanAccess === "function" ? (req) => client.setLanAccess(req) : null;
     if (!updater) {
       lanNotice = { kind: "error", text: "\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u5728\u6B64\u4FEE\u6539\u5C40\u57DF\u7F51\u8BBF\u95EE" };
       render();
       return;
     }
+    const target = lanTarget();
+    if (target !== lanNode || lanAccess?.allowNoPassword === false && payload.authMode === "no_password") return;
     lanAccessBusy = true;
     lanNotice = null;
     render();
@@ -7703,6 +7897,10 @@ function createConsoleModal(options = {}) {
     }
     if (disposed) return;
     lanAccessBusy = false;
+    if (target !== lanTarget()) {
+      render();
+      return;
+    }
     if (!result || result.ok !== true) {
       const msg = result?.message || "\u66F4\u65B0\u5C40\u57DF\u7F51\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
       lanNotice = { kind: "error", text: msg };
@@ -7710,25 +7908,15 @@ function createConsoleModal(options = {}) {
       render();
       return;
     }
-    lanAccess = {
-      ok: true,
-      supported: result.supported,
-      enabled: result.enabled,
-      hasPassword: result.hasPassword,
-      username: result.username || "user",
-      host: result.host || "127.0.0.1",
-      port: result.port || 0,
-      lanUrls: Array.isArray(result.lanUrls) ? result.lanUrls : [],
-      loopbackClient: result.loopbackClient !== false
-    };
+    lanAccess = { ...lanAccess, ...result };
     lanUsernameDraft = lanAccess.username;
     lanPasswordDraft = "";
     lanWizardMode = "closed";
     lanNotice = {
       kind: "ok",
-      text: result.enabled ? "\u5DF2\u4FDD\u5B58\u5C40\u57DF\u7F51\u8BBF\u95EE\u914D\u7F6E\uFF0C\u6B63\u5728\u91CD\u542F\u670D\u52A1\u751F\u6548\u2026" : "\u5DF2\u5173\u95ED\u5C40\u57DF\u7F51\u8BBF\u95EE\uFF0C\u6B63\u5728\u91CD\u542F\u670D\u52A1\u751F\u6548\u2026"
+      text: result.requiresManualRestart ? "\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5230 config.yaml\uFF0C\u624B\u52A8\u91CD\u542F SillyTavern \u540E\u751F\u6548" : result.restarting && lanAccess.allowNoPassword === false ? "\u5BBF\u4E3B\u673A SillyTavern \u6B63\u5728\u91CD\u542F\u751F\u6548\uFF0C\u8FDE\u63A5\u5C06\u81EA\u52A8\u6062\u590D" : result.restarting ? "\u5DF2\u4FDD\u5B58\u5C40\u57DF\u7F51\u8BBF\u95EE\u914D\u7F6E\uFF0C\u6B63\u5728\u91CD\u542F\u670D\u52A1\u751F\u6548\u2026" : "\u5C40\u57DF\u7F51\u8BBF\u95EE\u914D\u7F6E\u5DF2\u4FDD\u5B58"
     };
-    if (result.restarting === true) {
+    if (result.restarting && !result.requiresManualRestart && lanAccess.allowNoPassword !== false) {
       restarting = true;
       if (restartWatchdog !== null) {
         clearTimeout(restartWatchdog);
@@ -7750,9 +7938,12 @@ function createConsoleModal(options = {}) {
     const row = createNode(doc, "div", "agy-console-option-row");
     const textWrap = createNode(doc, "div", "agy-console-option-text");
     const enabled = lanAccess?.enabled === true;
-    const supported = lanAccess?.supported === true;
-    const loopbackClient = lanAccess?.loopbackClient !== false;
-    const statusSuffix = enabled ? lanAccess?.hasPassword ? "\uFF08\u5DF2\u5F00\u542F \xB7 \u5BC6\u7801\u4FDD\u62A4\uFF09" : "\uFF08\u5DF2\u5F00\u542F \xB7 \u65E0\u5BC6\u7801\uFF09" : "\uFF08\u4EC5\u672C\u673A 127.0.0.1\uFF09";
+    const manual = lanAccess?.managedBy === "direct" || lanAccess?.restartMode === "manual";
+    const remote = lanAccess?.allowNoPassword === false;
+    const supported = lanAccess?.supported === true && lanAccess.writable !== false && lanAccess.managedBy !== "docker" && lanAccess.managedBy !== "unknown";
+    const canEdit = remote || lanAccess?.loopbackClient !== false;
+    const unknown = !lanAccess?.ok || lanAccess.readable === false || lanAccess.managedBy === "unknown" || !supported && lanAccess.readable !== true && !enabled;
+    const statusSuffix = unknown ? "\uFF08\u72B6\u6001\u672A\u77E5\uFF09" : enabled ? lanAccess?.hasPassword ? "\uFF08\u5DF2\u5F00\u542F \xB7 \u5BC6\u7801\u4FDD\u62A4\uFF09" : "\uFF08\u5DF2\u5F00\u542F \xB7 \u65E0\u5BC6\u7801\uFF09" : "\uFF08\u4EC5\u672C\u673A 127.0.0.1\uFF09";
     textWrap.append(
       createNode(doc, "span", "agy-console-option-title", "\u5C40\u57DF\u7F51\u8BBF\u95EE" + statusSuffix),
       createNode(
@@ -7767,14 +7958,14 @@ function createConsoleModal(options = {}) {
     toggle.id = "agy-console-lan-toggle";
     toggle.type = "checkbox";
     toggle.checked = enabled || lanWizardMode === "enable";
-    toggle.disabled = !supported || !loopbackClient || lanAccessBusy || restarting;
+    toggle.disabled = !supported || !canEdit || lanAccessBusy || restarting;
     toggle.dataset.agyAction = "lan-access-toggle";
     toggle.setAttribute("aria-label", "\u5C40\u57DF\u7F51\u8BBF\u95EE\u5F00\u5173");
     toggle.setAttribute("aria-checked", toggle.checked ? "true" : "false");
     const track = createNode(doc, "span", "agy-console-switch-track");
     track.append(createNode(doc, "i", "agy-console-switch-knob"));
     toggle.addEventListener("change", () => {
-      if (!supported || !loopbackClient || lanAccessBusy || restarting) return;
+      if (!supported || !canEdit || lanAccessBusy || restarting) return;
       lanNotice = null;
       if (!enabled) {
         lanWizardMode = lanWizardMode === "enable" ? "closed" : "enable";
@@ -7794,10 +7985,10 @@ function createConsoleModal(options = {}) {
           doc,
           "p",
           "agy-console-hint",
-          "\u5F53\u524D\u7531\u5916\u90E8\u9152\u9986\u6216 Docker \u6258\u7BA1\uFF0C\u8BF7\u5728\u5176\u542F\u52A8\u53C2\u6570\u6216 config.yaml \u4E2D\u8C03\u6574\u76D1\u542C\u5730\u5740\u3002"
+          lanAccess?.message || (lanAccess?.managedBy === "docker" ? "Docker \u73AF\u5883\u53EA\u8BFB\uFF0C\u8BF7\u901A\u8FC7\u5BB9\u5668\u914D\u7F6E\u6216\u73AF\u5883\u53D8\u91CF\u8C03\u6574\u3002" : lanAccess?.managedBy === "unknown" ? "\u672A\u5B9A\u4F4D\u5230 config.yaml" : "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u5C40\u57DF\u7F51\u914D\u7F6E\u3002")
         )
       );
-    } else if (!loopbackClient) {
+    } else if (!canEdit) {
       block.append(
         createNode(
           doc,
@@ -7807,7 +7998,11 @@ function createConsoleModal(options = {}) {
         )
       );
     }
-    if (lanWizardMode === "enable" && supported && loopbackClient) {
+    if (manual && supported) {
+      block.append(createNode(doc, "p", "agy-console-hint", "\u4FDD\u5B58\u540E\u9700\u624B\u52A8\u91CD\u542F SillyTavern \u751F\u6548"));
+    }
+    const restartHint = manual ? "" : "\uFF08\u5C06\u91CD\u542F\u670D\u52A1\uFF09";
+    if (lanWizardMode === "enable" && supported && canEdit) {
       const wizard = createNode(doc, "div", "agy-console-lan-wizard");
       wizard.dataset.agyLanWizard = "enable";
       wizard.append(
@@ -7815,7 +8010,7 @@ function createConsoleModal(options = {}) {
           doc,
           "p",
           "agy-console-option-title",
-          "\u5F00\u542F\u5C40\u57DF\u7F51\u8BBF\u95EE\u524D\uFF0C\u662F\u5426\u8BBE\u7F6E\u8BBF\u95EE\u5BC6\u7801\uFF1F"
+          remote ? "\u8BF7\u8BBE\u7F6E\u6216\u6CBF\u7528 SillyTavern \u8BBF\u95EE\u5BC6\u7801" : "\u5F00\u542F\u5C40\u57DF\u7F51\u8BBF\u95EE\u524D\uFF0C\u662F\u5426\u8BBE\u7F6E\u8BBF\u95EE\u5BC6\u7801\uFF1F"
         )
       );
       const seg = createNode(doc, "div", "agy-console-segmented");
@@ -7842,8 +8037,8 @@ function createConsoleModal(options = {}) {
         render();
       });
       seg.append(btnPass, btnNoPass);
-      wizard.append(seg);
-      if (lanAuthChoice === "password") {
+      if (!remote) wizard.append(seg);
+      if (remote || lanAuthChoice === "password") {
         if (lanAccess?.hasPassword) {
           const keepNote = createNode(
             doc,
@@ -7851,7 +8046,7 @@ function createConsoleModal(options = {}) {
             "agy-console-hint",
             "\u5F53\u524D\u5DF2\u914D\u7F6E SillyTavern \u8BBF\u95EE\u5BC6\u7801\uFF0C\u53EF\u76F4\u63A5\u6CBF\u7528\uFF0C\u4E5F\u53EF\u5728\u6B64\u8F93\u5165\u65B0\u5BC6\u7801\u66F4\u65B0\u3002"
           );
-          const keepBtn = createButton(doc, "agy-console-btn", "\u6CBF\u7528\u5DF2\u6709\u5BC6\u7801\u5E76\u5F00\u542F\uFF08\u5C06\u91CD\u542F\u670D\u52A1\uFF09");
+          const keepBtn = createButton(doc, "agy-console-btn", "\u6CBF\u7528\u5DF2\u6709\u5BC6\u7801\u5E76\u5F00\u542F" + restartHint);
           keepBtn.dataset.agyAction = "lan-confirm-keep-password";
           keepBtn.disabled = lanAccessBusy || restarting;
           keepBtn.addEventListener("click", () => {
@@ -7882,13 +8077,13 @@ function createConsoleModal(options = {}) {
         const submitBtn = createButton(
           doc,
           "agy-console-btn agy-console-primary",
-          "\u4FDD\u5B58\u5BC6\u7801\u5E76\u5F00\u542F\uFF08\u5C06\u91CD\u542F\u670D\u52A1\uFF09"
+          "\u4FDD\u5B58\u5BC6\u7801\u5E76\u5F00\u542F" + restartHint
         );
         submitBtn.dataset.agyAction = "lan-confirm-password";
         submitBtn.disabled = lanAccessBusy || restarting;
         submitBtn.addEventListener("click", () => {
           if (!lanPasswordDraft.trim()) {
-            lanNotice = { kind: "error", text: "\u8BF7\u8F93\u5165\u975E\u7A7A\u8BBF\u95EE\u5BC6\u7801\uFF0C\u6216\u5207\u6362\u4E3A\u300C\u4E0D\u8BBE\u5BC6\u7801\u300D\u786E\u8BA4\u5F00\u542F\u3002" };
+            lanNotice = { kind: "error", text: "\u8BF7\u8F93\u5165\u975E\u7A7A\u8BBF\u95EE\u5BC6\u7801\u3002" };
             render();
             return;
           }
@@ -7922,7 +8117,7 @@ function createConsoleModal(options = {}) {
         const confirmNoPassBtn = createButton(
           doc,
           "agy-console-btn agy-console-danger",
-          "\u786E\u8BA4\u4E0D\u8BBE\u5BC6\u7801\u5E76\u5F00\u542F\uFF08\u5C06\u91CD\u542F\u670D\u52A1\uFF09"
+          "\u786E\u8BA4\u4E0D\u8BBE\u5BC6\u7801\u5E76\u5F00\u542F" + restartHint
         );
         confirmNoPassBtn.dataset.agyAction = "lan-confirm-no-password";
         confirmNoPassBtn.disabled = lanAccessBusy || restarting;
@@ -7944,7 +8139,7 @@ function createConsoleModal(options = {}) {
         wizard.append(actions);
       }
       block.append(wizard);
-    } else if (lanWizardMode === "disable" && supported && loopbackClient) {
+    } else if (lanWizardMode === "disable" && supported && canEdit) {
       const wizard = createNode(doc, "div", "agy-console-lan-wizard");
       wizard.dataset.agyLanWizard = "disable";
       wizard.append(
@@ -7952,14 +8147,14 @@ function createConsoleModal(options = {}) {
           doc,
           "p",
           "agy-console-option-desc",
-          "\u5173\u95ED\u5C40\u57DF\u7F51\u8BBF\u95EE\u5C06\u6536\u56DE\u76D1\u542C\u81F3\u672C\u673A 127.0.0.1 \u5E76\u6062\u590D IP \u767D\u540D\u5355\uFF0C\u786E\u8BA4\u540E\u5C06\u81EA\u52A8\u91CD\u542F\u670D\u52A1\u751F\u6548\u3002"
+          "\u5173\u95ED\u5C40\u57DF\u7F51\u8BBF\u95EE\u5C06\u6536\u56DE\u76D1\u542C\u81F3\u672C\u673A 127.0.0.1 \u5E76\u6062\u590D IP \u767D\u540D\u5355\u3002"
         )
       );
       const actions = createNode(doc, "div", "agy-console-lan-actions");
       const confirmOffBtn = createButton(
         doc,
         "agy-console-btn agy-console-primary",
-        "\u786E\u8BA4\u5173\u95ED\u5E76\u91CD\u542F\u670D\u52A1"
+        manual ? "\u786E\u8BA4\u5173\u95ED" : "\u786E\u8BA4\u5173\u95ED\u5E76\u91CD\u542F\u670D\u52A1"
       );
       confirmOffBtn.dataset.agyAction = "lan-confirm-disable";
       confirmOffBtn.disabled = lanAccessBusy || restarting;
@@ -8809,6 +9004,7 @@ function createConsoleModal(options = {}) {
     }
   };
   const clearNodeExportPairingArm = () => {
+    if (nodeDialog) nodeDialog.rotateUntil = 0;
     nodeExportPairingArmedUntil = 0;
     if (nodeExportPairingConfirmTimer !== null) {
       clearTimeout(nodeExportPairingConfirmTimer);
@@ -8827,7 +9023,15 @@ function createConsoleModal(options = {}) {
       nodeExportPairingButton.textContent = dialog.exportingPairing ? CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT : exportArmed ? CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT + "(" + String(exportRemainSec) + "s)" : CONSOLE_NODES_EXPORT_PAIRING_TEXT;
       nodeExportPairingButton.dataset.armed = exportArmed ? "true" : "false";
       nodeExportPairingButton.className = "agy-console-btn agy-console-node-pairing-export-btn" + (exportArmed ? " is-armed" : "");
-      nodeExportPairingButton.disabled = dialog.exportingPairing || dialog.saving;
+      nodeExportPairingButton.disabled = dialog.exportingPairing || dialog.saving || !!localExportHint(dialog.local);
+    }
+    if (dialog?.rotateButton) {
+      const remaining = Math.ceil((dialog.rotateUntil - current) / 1e3);
+      dialog.rotateButton.textContent = remaining > 0 ? "\u786E\u8BA4\u91CD\u7F6E(" + remaining + "s)" : "\u91CD\u7F6E\u914D\u5BF9\u4E32";
+      dialog.rotateButton.dataset.armed = String(remaining > 0);
+      dialog.rotateButton.classList.toggle("is-armed", remaining > 0);
+      if (remaining <= 0) dialog.rotateUntil = 0;
+      dialog.rotateButton.disabled = dialog.saving || dialog.exportingPairing || !!localExportHint(dialog.local);
     }
     scheduleNodeExportPairingTick();
   };
@@ -8836,8 +9040,9 @@ function createConsoleModal(options = {}) {
       clearTimeout(nodeExportPairingConfirmTimer);
       nodeExportPairingConfirmTimer = null;
     }
-    if (disposed || !nodeDialog || nodeExportPairingArmedUntil === 0) return;
-    if (now() >= nodeExportPairingArmedUntil) {
+    if (disposed || !nodeDialog) return;
+    if ((nodeDialog.rotateUntil ?? 0) <= now() && nodeExportPairingArmedUntil === 0) return;
+    if (nodeExportPairingArmedUntil && now() >= nodeExportPairingArmedUntil) {
       clearNodeExportPairingArm();
       return;
     }
@@ -8898,12 +9103,13 @@ function createConsoleModal(options = {}) {
   const applyNodesState = (state) => {
     if (!state) return;
     const previous = usageIdentity();
+    if (localNode && state.localNode) localNodeState = state.localNode;
     const requestedId = typeof state.activeNodeId === "string" ? state.activeNodeId.trim() : LOCAL_NODE_ID2;
     const nextId = !localNode && requestedId === LOCAL_NODE_ID2 ? "" : requestedId;
     if (nextId !== activeNodeId) resetNodeLogin();
     activeNodeId = nextId;
     activeNodeType = nextId !== "" && state.activeNodeType === "remote" ? "remote" : "local";
-    activeNodeName = String(state.activeNodeName ?? "").trim() || (nextId === "" ? "\u672A\u9009\u62E9\u8282\u70B9" : activeNodeType === "local" ? "\u672C\u5730\u8282\u70B9" : activeNodeId);
+    activeNodeName = nextId === LOCAL_NODE_ID2 && localNodeState?.config.name || String(state.activeNodeName ?? "").trim() || (nextId === "" ? "\u672A\u9009\u62E9\u8282\u70B9" : activeNodeType === "local" ? "\u672C\u5730\u8282\u70B9" : activeNodeId);
     if (state.localAccountEmail !== void 0) localAccountEmail = state.localAccountEmail;
     localNodeAvailable = localNode && state.localAvailable !== false;
     localNodeUnavailableReason = String(state.localUnavailableReason ?? "").trim();
@@ -8921,20 +9127,34 @@ function createConsoleModal(options = {}) {
     nodesLoading = true;
     try {
       const response = await client.getAcpNodes();
-      if (disposed) return;
+      if (disposed || nodesRefreshPending) return;
       if (response.ok) {
         multiUserUnsupported = false;
         applyNodesState(response);
+        const dialog = nodeDialog;
+        if (dialog?.mode === "edit" && !dialog.saving && dialog.nodeId !== LOCAL_NODE_ID2 && !remoteNodes.some((node) => node.id === dialog.nodeId)) {
+          clearNodeExportPairingArm();
+          nodeDialog = null;
+        }
       } else if (response.errorType === "multi_user_unsupported") {
         multiUserUnsupported = true;
       }
     } catch {
     } finally {
       nodesLoading = false;
+      if (nodesRefreshPending) {
+        nodesRefreshPending = false;
+        if (opened && !docked) void loadNodes();
+      }
       if (!disposed && opened) {
         render();
       }
     }
+  };
+  const invalidateNodes = () => {
+    nodesLoaded = false;
+    if (nodesLoading) nodesRefreshPending = true;
+    else if (opened && !docked) void loadNodes();
   };
   const formatNodeTestStatusText = (result) => {
     if (result.ok && result.reachable) {
@@ -8979,6 +9199,7 @@ function createConsoleModal(options = {}) {
     try {
       const result = await client.testAcpNode(nodeId);
       if (disposed) return;
+      if (result.errorCode === "NODE_NOT_FOUND") invalidateNodes();
       nodeTestResults.set(nodeId, result);
       if (result.ok) {
         notices.delete(nodeId);
@@ -9015,6 +9236,7 @@ function createConsoleModal(options = {}) {
     try {
       const res = await client.activateAcpNode(nodeId);
       if (disposed) return;
+      if (res.errorCode === "NODE_NOT_FOUND") invalidateNodes();
       if (res.busy || res.errorCode === "REMOTE_NODE_SWITCH_BUSY") {
         nodesNotice = { tone: "error", text: CONSOLE_NODES_SWITCH_BUSY_TEXT };
         return;
@@ -9030,7 +9252,7 @@ function createConsoleModal(options = {}) {
       const previous = usageIdentity();
       activeNodeId = res.activeNodeId || nodeId;
       syncNodeContext(previous);
-      activeNodeName = res.activeNodeName || displayName;
+      activeNodeName = activeNodeId === LOCAL_NODE_ID2 && localNodeState?.config.name || res.activeNodeName || displayName;
       activeNodeType = res.activeNodeType === "remote" ? "remote" : "local";
       activeNodeAvailable = true;
       noAvailableNodes = false;
@@ -9067,6 +9289,7 @@ function createConsoleModal(options = {}) {
     try {
       const res = await client.deleteAcpNode(nodeId);
       if (disposed) return;
+      if (res.errorCode === "NODE_NOT_FOUND") invalidateNodes();
       if (!res.ok) {
         nodesNotice = { tone: "error", text: res.error || "\u5220\u9664\u8FDC\u7AEF\u8282\u70B9\u5931\u8D25\u3002" };
         render();
@@ -9138,13 +9361,15 @@ function createConsoleModal(options = {}) {
     box.append(hint, cmdCode, copyBtn, feedback);
     return box;
   };
-  const openNodeDialog = (mode, item) => {
+  const openNodeDialog = (mode, item, local) => {
     if (disposed) return;
     clearNodeDeleteArm();
     clearNodeExportPairingArm();
     nodeDialog = {
+      rotateUntil: 0,
       mode,
-      nodeId: mode === "edit" && item ? item.id : "",
+      local,
+      nodeId: local ? LOCAL_NODE_ID2 : mode === "edit" && item ? item.id : "",
       pairingUri: "",
       pairingError: "",
       note: item?.note ?? "",
@@ -9165,11 +9390,49 @@ function createConsoleModal(options = {}) {
     };
     markNodeDialogDirty();
     render();
+    const openedDialog = nodeDialog;
+    if (item && client?.supportsPairingReset && client.resetAcpNodePairing) {
+      void client.supportsPairingReset(item.id).then((supported) => {
+        if (disposed || openedDialog !== nodeDialog || !supported) return;
+        openedDialog.canReset = true;
+        if (openedDialog.rotateButton) openedDialog.rotateButton.hidden = false;
+      }).catch(() => {
+      });
+    }
+    return nodeDialog;
+  };
+  const localExportHint = (local) => {
+    if (!local) return "";
+    const { snapshot, draft } = local;
+    if (!snapshot || !draft) return "\u6B63\u5728\u8BFB\u53D6\u672C\u5730\u8282\u70B9\u2026";
+    if (!draft.sharingEnabled) return snapshot.config.sharingEnabled ? "\u4FDD\u5B58\u540E\u5C06\u5173\u95ED\u5BF9\u5916\u5171\u4EAB\uFF0C\u5176\u4ED6\u8BBE\u5907\u5C06\u65E0\u6CD5\u8FDE\u63A5" : "\u8BF7\u5148\u5F00\u542F\u300C\u5141\u8BB8\u5176\u4ED6\u8BBE\u5907\u8FDE\u63A5\u300D\u5E76\u4FDD\u5B58";
+    if (Object.keys(draft).some((key) => draft[key] !== snapshot.config[key])) {
+      return "\u914D\u7F6E\u5DF2\u4FEE\u6539\uFF0C\u8BF7\u5148\u4FDD\u5B58\u540E\u518D\u5BFC\u51FA\u6216\u91CD\u7F6E\u914D\u5BF9\u4E32";
+    }
+    return snapshot.sharingActive ? "" : "\u5171\u4EAB\u672A\u542F\u52A8\uFF0C\u8BF7\u68C0\u67E5\u76D1\u542C\u5730\u5740\u548C\u7AEF\u53E3";
+  };
+  const loadLocalEditor = (local, state) => {
+    local.snapshot = localNodeState = state;
+    const { name, note, sharingEnabled, bindMode, bindHost, port, publicEndpoint } = state.config;
+    local.draft = { name, note, sharingEnabled, bindMode, bindHost, port, publicEndpoint };
+    if (activeNodeId === LOCAL_NODE_ID2) activeNodeName = name;
+  };
+  const openLocalNodeDialog = async () => {
+    const local = {};
+    const dialog = openNodeDialog("edit", void 0, local);
+    if (!dialog) return;
+    const result = client?.getLocalNodeSettings ? await client.getLocalNodeSettings().catch(() => null) : { ok: true, localNode: localNodeState, error: "" };
+    if (disposed || nodeDialog !== dialog) return;
+    if (result?.ok && result.localNode) loadLocalEditor(local, result.localNode);
+    else dialog.error = result?.error || "\u8BFB\u53D6\u672C\u5730\u8282\u70B9\u5931\u8D25\u3002";
+    markNodeDialogDirty();
+    render();
   };
   const handleExportNodePairing = async () => {
-    if (disposed || !pairingExport || !nodeDialog || nodeDialog.mode !== "edit" || !nodeDialog.nodeId || nodeDialog.exportingPairing || nodeDialog.saving) {
+    if (disposed || !pairingExport || !nodeDialog || nodeDialog.mode !== "edit" || !nodeDialog.nodeId || localExportHint(nodeDialog.local) || nodeDialog.exportingPairing || nodeDialog.saving) {
       return;
     }
+    nodeDialog.rotateUntil = 0;
     const currentNow = now();
     if (nodeExportPairingArmedUntil <= currentNow) {
       nodeExportPairingArmedUntil = currentNow + 5e3;
@@ -9186,6 +9449,7 @@ function createConsoleModal(options = {}) {
       render();
       return;
     }
+    const targetDialog = nodeDialog;
     const targetNodeId = nodeDialog.nodeId;
     nodeDialog.exportingPairing = true;
     nodeDialog.exportPairingNotice = null;
@@ -9194,11 +9458,11 @@ function createConsoleModal(options = {}) {
     render();
     try {
       const res = await client.exportAcpNodePairing(targetNodeId);
-      if (disposed || !nodeDialog || nodeDialog.mode !== "edit" || nodeDialog.nodeId !== targetNodeId) {
+      if (disposed || nodeDialog !== targetDialog) {
         return;
       }
-      nodeDialog.exportingPairing = false;
       if (!res?.ok || !res.pairingUri) {
+        nodeDialog.exportingPairing = false;
         nodeDialog.exportPairingNotice = {
           tone: "error",
           text: res?.error || CONSOLE_NODES_EXPORT_PAIRING_FAILED_TEXT
@@ -9208,29 +9472,31 @@ function createConsoleModal(options = {}) {
         return;
       }
       const copied = await copyTextSafe(res.pairingUri);
-      if (disposed || !nodeDialog || nodeDialog.mode !== "edit" || nodeDialog.nodeId !== targetNodeId) {
+      if (disposed || nodeDialog !== targetDialog) {
         return;
       }
+      nodeDialog.exportingPairing = false;
       if (copied) {
+        const copiedText = res.loopbackOnly ? CONSOLE_NODES_EXPORT_PAIRING_COPIED_LOOPBACK_TEXT : CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT;
         nodeDialog.exportedPairingFallbackUri = "";
         nodeDialog.exportPairingNotice = {
           tone: "ok",
-          text: CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT
+          text: copiedText
         };
-        toast(CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT);
+        toast(copiedText);
         markNodeDialogDirty();
         render();
       } else {
         nodeDialog.exportedPairingFallbackUri = res.pairingUri;
         nodeDialog.exportPairingNotice = {
           tone: "ok",
-          text: CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_HINT
+          text: res.loopbackOnly ? CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_LOOPBACK_HINT : CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_HINT
         };
         markNodeDialogDirty();
         render();
       }
     } catch {
-      if (disposed || !nodeDialog || nodeDialog.mode !== "edit" || nodeDialog.nodeId !== targetNodeId) {
+      if (disposed || nodeDialog !== targetDialog) {
         return;
       }
       nodeDialog.exportingPairing = false;
@@ -9245,6 +9511,25 @@ function createConsoleModal(options = {}) {
   };
   const testNodeDialogDraft = async () => {
     if (disposed || !nodeDialog || nodeDialog.testing || !client?.testAcpNode) return;
+    if (nodeDialog.local) {
+      const target = nodeDialog;
+      target.testing = true;
+      markNodeDialogDirty();
+      render();
+      try {
+        target.testResult = await client.testAcpNode(LOCAL_NODE_ID2);
+        if (target.testResult.errorCode === "NODE_NOT_FOUND") invalidateNodes();
+      } catch {
+        target.testResult = { ok: false, reachable: false, error: "\u672C\u5730 ACP \u6D4B\u8BD5\u5931\u8D25\u3002" };
+      } finally {
+        target.testing = false;
+        if (!disposed && target === nodeDialog) {
+          markNodeDialogDirty();
+          render();
+        }
+      }
+      return;
+    }
     const security = classifyEndpointSecurity(nodeDialog.endpoint);
     if (!security.ok) {
       nodeDialog.error = security.message;
@@ -9282,6 +9567,7 @@ function createConsoleModal(options = {}) {
         ...nodeDialog.allowInsecurePublicHttp ? { allowInsecurePublicHttp: true } : {}
       };
       const res = await client.testAcpNode(payload);
+      if (res.errorCode === "NODE_NOT_FOUND") invalidateNodes();
       if (disposed || !nodeDialog) return;
       nodeDialog.testResult = res;
     } catch {
@@ -9352,6 +9638,7 @@ function createConsoleModal(options = {}) {
       };
       const res = savedMode === "edit" && editedId ? await client?.updateAcpNode?.(editedId, payload) : await client?.addAcpNode?.(payload);
       if (disposed) return;
+      if (res?.errorCode === "NODE_NOT_FOUND") invalidateNodes();
       if (!res || !res.ok) {
         if (nodeDialog) {
           nodeDialog.saving = false;
@@ -9389,6 +9676,7 @@ function createConsoleModal(options = {}) {
             activeNodeType: "remote"
           } : await client.activateAcpNode(savedNodeId);
           if (disposed) return;
+          if (actRes.errorCode === "NODE_NOT_FOUND") invalidateNodes();
           if (actRes.busy || actRes.errorCode === "REMOTE_NODE_SWITCH_BUSY") {
             nodesNotice = { tone: "error", text: CONSOLE_NODES_SAVED_ACTIVATE_BUSY_TEXT };
             toast(CONSOLE_NODES_SAVED_ACTIVATE_BUSY_TEXT);
@@ -9446,124 +9734,7 @@ function createConsoleModal(options = {}) {
       }
     }
   };
-  const renderNodeDialogCard = (dialog) => {
-    const card = createNode(doc, "div", "agy-console-prompt-dialog agy-console-node-dialog");
-    card.setAttribute("role", "dialog");
-    card.setAttribute("aria-modal", "true");
-    card.dataset.agyNodeDialog = dialog.mode;
-    card.append(
-      createNode(
-        doc,
-        "div",
-        "agy-console-prompt-dialog-title",
-        dialog.mode === "edit" ? "\u7F16\u8F91\u8FDC\u7AEF\u8282\u70B9" : "\u6DFB\u52A0\u8FDC\u7AEF\u8282\u70B9"
-      )
-    );
-    const endpointRaw = dialog.endpoint.trim();
-    const endpointCheck = endpointRaw ? classifyEndpointSecurity(endpointRaw) : null;
-    const pairingBox = createNode(doc, "div", "agy-console-node-pairing-box");
-    const pairingHead = createNode(doc, "div", "agy-console-node-pairing-head");
-    const pairingTitleLabel = createNode(
-      doc,
-      "label",
-      "agy-console-prompt-dialog-text",
-      "\u7C98\u8D34\u4E00\u952E\u914D\u5BF9\u4E32"
-    );
-    pairingTitleLabel.htmlFor = "agy-console-node-pairing-input";
-    pairingHead.append(pairingTitleLabel);
-    if (pairingExport && dialog.mode === "edit" && dialog.nodeId) {
-      const currentNow = now();
-      const exportArmed = !dialog.exportingPairing && nodeExportPairingArmedUntil > currentNow;
-      const exportRemainSec = exportArmed ? Math.max(1, Math.ceil((nodeExportPairingArmedUntil - currentNow) / 1e3)) : 0;
-      const exportBtnText = dialog.exportingPairing ? CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT : exportArmed ? CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT + "(" + String(exportRemainSec) + "s)" : CONSOLE_NODES_EXPORT_PAIRING_TEXT;
-      const exportBtn = createButton(
-        doc,
-        "agy-console-btn agy-console-node-pairing-export-btn" + (exportArmed ? " is-armed" : ""),
-        exportBtnText
-      );
-      exportBtn.dataset.agyAction = "node-dialog-export-pairing";
-      exportBtn.dataset.armed = exportArmed ? "true" : "false";
-      exportBtn.disabled = dialog.exportingPairing || dialog.saving;
-      exportBtn.addEventListener("click", () => {
-        void handleExportNodePairing();
-      });
-      nodeExportPairingButton = exportBtn;
-      pairingHead.append(exportBtn);
-    }
-    const pairingInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
-    pairingInput.id = "agy-console-node-pairing-input";
-    pairingInput.type = "text";
-    pairingInput.placeholder = "\u7C98\u8D34\u8282\u70B9\u4E00\u952E\u914D\u5BF9\u4E32\uFF08agy-node://v1/...\uFF09\uFF0C\u81EA\u52A8\u586B\u5145\u914D\u7F6E\u5E76\u6D4B\u8BD5\u8FDE\u63A5";
-    pairingInput.value = dialog.pairingUri;
-    pairingInput.autocomplete = "off";
-    pairingInput.spellcheck = false;
-    pairingInput.dataset.agyNodeField = "pairingUri";
-    const pairingErrEl = createNode(
-      doc,
-      "div",
-      "agy-console-node-pairing-error",
-      dialog.pairingError
-    );
-    pairingErrEl.dataset.agyNodePairingError = "true";
-    pairingErrEl.hidden = !dialog.pairingError;
-    const caBadgeRow = createNode(doc, "div", "agy-console-node-ca-badge");
-    caBadgeRow.dataset.agyNodeCaBadge = "true";
-    caBadgeRow.hidden = !dialog.tlsCaPem.trim();
-    const caBadgeText = createNode(doc, "span", void 0, options.showCaPemWebViewHint ? "\u914D\u5BF9\u4E32\u542B CA \u8BC1\u4E66\uFF0CTT WebView \u9700\u7531\u7CFB\u7EDF\u4FE1\u4EFB\u8BE5\u8BC1\u4E66\u3002" : "\u5DF2\u5305\u542B\u8282\u70B9\u5185\u7F6E HTTPS \u8BC1\u4E66");
-    const caClearBtn = createButton(
-      doc,
-      "agy-console-node-ca-clear-btn",
-      "\u6E05\u9664\u5185\u7F6E\u8BC1\u4E66"
-    );
-    caClearBtn.dataset.agyAction = "clear-node-ca-pem";
-    caClearBtn.addEventListener("click", () => {
-      if (!nodeDialog) return;
-      nodeDialog.tlsCaPem = "";
-      nodeDialog.tlsCaPemTouched = true;
-      caBadgeRow.hidden = true;
-    });
-    caBadgeRow.append(caBadgeText, caClearBtn);
-    let lastAppliedPairing = "";
-    const applyPairingUri = (rawValue) => {
-      if (!nodeDialog) return;
-      nodeDialog.pairingUri = rawValue;
-      const trimmed = rawValue.trim();
-      if (!trimmed) {
-        lastAppliedPairing = "";
-        nodeDialog.pairingError = "";
-        pairingErrEl.textContent = "";
-        pairingErrEl.hidden = true;
-        return;
-      }
-      if (trimmed === lastAppliedPairing) return;
-      const decoded = decodeRemoteNodePairingUri(trimmed);
-      if (!decoded.ok) {
-        lastAppliedPairing = "";
-        nodeDialog.pairingError = PAIRING_ERROR_SAFE_HINT;
-        pairingErrEl.textContent = PAIRING_ERROR_SAFE_HINT;
-        pairingErrEl.hidden = false;
-        return;
-      }
-      lastAppliedPairing = trimmed;
-      nodeDialog.name = decoded.payload.name || nodeDialog.name;
-      nodeDialog.endpoint = decoded.payload.endpoint;
-      nodeDialog.secret = decoded.payload.secret;
-      nodeDialog.tlsCaPem = decoded.payload.caPem ?? "";
-      nodeDialog.tlsCaPemTouched = true;
-      nodeDialog.pairingError = "";
-      nodeDialog.error = "";
-      pairingErrEl.textContent = "";
-      pairingErrEl.hidden = true;
-      caBadgeRow.hidden = !nodeDialog.tlsCaPem.trim();
-      nameInput.value = nodeDialog.name;
-      epInput.value = nodeDialog.endpoint;
-      secretInput.value = nodeDialog.secret;
-      void testNodeDialogDraft();
-    };
-    pairingInput.addEventListener("input", () => {
-      applyPairingUri(pairingInput.value);
-    });
-    pairingBox.append(pairingHead, pairingInput, pairingErrEl, caBadgeRow);
+  const appendPairingResult = (dialog, pairingBox) => {
     if (dialog.exportPairingNotice) {
       const exportNoticeEl = createNode(
         doc,
@@ -9615,132 +9786,465 @@ function createConsoleModal(options = {}) {
       } catch {
       }
     }
+  };
+  const saveLocalOrResetPairing = async (dialog, rotate2) => {
+    const local = dialog.local;
+    if (dialog !== nodeDialog || dialog.saving || dialog.exportingPairing) return;
+    if (rotate2 && dialog.rotateUntil <= now()) {
+      clearNodeExportPairingArm();
+      dialog.rotateUntil = now() + 5e3;
+      paintNodeExportPairingButton();
+      return;
+    }
+    clearNodeExportPairingArm();
+    dialog.saving = true;
+    dialog.error = "";
+    dialog.exportedPairingFallbackUri = "";
+    dialog.exportPairingNotice = null;
+    markNodeDialogDirty();
+    render();
+    try {
+      if (!local) {
+        const response = await client?.resetAcpNodePairing?.(dialog.nodeId);
+        if (response && "errorCode" in response && response.errorCode === "NODE_NOT_FOUND") invalidateNodes();
+        if (!response?.ok) dialog.error = response?.error || "\u91CD\u7F6E\u914D\u5BF9\u4E32\u5931\u8D25\u3002";
+        else {
+          dialog.secret = dialog.pairingUri = "";
+          dialog.exportPairingNotice = { tone: "ok", text: "\u5DF2\u91CD\u7F6E\u914D\u5BF9\u4E32\uFF0C\u8BF7\u91CD\u65B0\u914D\u5BF9\u5176\u4ED6\u8BBE\u5907\u3002" };
+          void loadNodes();
+        }
+        return;
+      }
+      if (!local.draft) return;
+      const result = rotate2 ? await client?.rotateLocalNodeSecret?.() : await client?.updateLocalNodeSettings?.({ ...local.draft });
+      if (disposed || dialog !== nodeDialog) return;
+      if (result?.ok && result.localNode) {
+        loadLocalEditor(local, result.localNode);
+        dialog.exportPairingNotice = { tone: "ok", text: rotate2 ? "\u5DF2\u91CD\u7F6E\u914D\u5BF9\u4E32\uFF0C\u8BF7\u91CD\u65B0\u914D\u5BF9\u5176\u4ED6\u8BBE\u5907\u3002" : "\u5DF2\u4FDD\u5B58\u672C\u5730\u8282\u70B9\u3002" };
+      } else dialog.error = result?.error || "\u66F4\u65B0\u672C\u5730\u8282\u70B9\u5931\u8D25\u3002";
+    } catch {
+      dialog.error = rotate2 ? "\u91CD\u7F6E\u914D\u5BF9\u4E32\u5931\u8D25\u3002" : "\u66F4\u65B0\u672C\u5730\u8282\u70B9\u5931\u8D25\u3002";
+    } finally {
+      dialog.saving = false;
+      if (!disposed && dialog === nodeDialog) {
+        markNodeDialogDirty();
+        render();
+      }
+    }
+  };
+  const createNodeCancelButton = (dialog) => {
+    const cancel = createButton(doc, "agy-console-btn", "\u53D6\u6D88");
+    cancel.dataset.agyAction = "node-dialog-cancel";
+    cancel.disabled = dialog.saving;
+    cancel.addEventListener("click", () => {
+      clearNodeExportPairingArm();
+      dialog.exportedPairingFallbackUri = "";
+      nodeDialog = null;
+      render();
+    });
+    return cancel;
+  };
+  const appendLocalFields = (card, dialog, local, hint, result) => {
+    const { draft, snapshot } = local;
+    if (!snapshot || !draft) return;
+    const busy = dialog.saving || dialog.exportingPairing;
+    const refresh = () => {
+      hint.textContent = localExportHint(local);
+      hint.hidden = !hint.textContent;
+      paintNodeExportPairingButton();
+    };
+    const changed = (rebuild = false) => {
+      clearNodeExportPairingArm();
+      dialog.error = "";
+      dialog.exportPairingNotice = null;
+      dialog.exportedPairingFallbackUri = "";
+      result.replaceChildren();
+      refresh();
+      if (rebuild) {
+        markNodeDialogDirty();
+        render();
+      }
+    };
+    appendPairingResult(dialog, result);
+    if (snapshot.lastError) {
+      result.append(createNode(doc, "div", "agy-console-node-pairing-export-notice is-error", snapshot.lastError));
+    }
+    const field = (label, key, control) => {
+      const row2 = createNode(doc, "label", "agy-console-node-field");
+      control.dataset.agyNodeField = key;
+      control.disabled = busy;
+      row2.append(createNode(doc, "span", "agy-console-prompt-dialog-text", label), control);
+      card.append(row2);
+    };
+    const input = (key, label) => {
+      const el = createNode(doc, "input", "agy-console-prompt-dialog-input");
+      el.type = key === "port" ? "number" : "text";
+      el.value = String(draft[key]);
+      el.addEventListener("input", () => {
+        if (key === "port") draft.port = Number(el.value);
+        else draft[key] = el.value;
+        changed();
+      });
+      field(label, key, el);
+      return el;
+    };
+    const toggle = createNode(doc, "input", "agy-console-switch-input");
+    toggle.type = "checkbox";
+    toggle.checked = draft.sharingEnabled;
+    toggle.addEventListener("change", () => {
+      draft.sharingEnabled = toggle.checked;
+      changed(true);
+    });
+    toggle.dataset.agyNodeField = "sharingEnabled";
+    toggle.disabled = busy;
+    const row = createNode(doc, "label", "agy-console-node-field agy-console-sharing-toggle");
+    const pill = createNode(doc, "span", "agy-console-switch");
+    pill.append(toggle, createNode(doc, "span", "agy-console-switch-track"));
+    row.append(createNode(doc, "span", "agy-console-prompt-dialog-text", "\u5141\u8BB8\u5176\u4ED6\u8BBE\u5907\u8FDE\u63A5\uFF08\u5171\u4EAB\u672C\u673A\u8282\u70B9\uFF09"), pill);
+    card.append(row);
+    if (draft.sharingEnabled) {
+      const select = (key, label, options2) => {
+        const el = createNode(doc, "select", "agy-console-prompt-dialog-input");
+        for (const [value, text] of options2) {
+          const option = createNode(doc, "option", "", text);
+          option.value = value;
+          el.append(option);
+        }
+        el.value = draft[key];
+        field(label, key, el);
+        return el;
+      };
+      const mode = select("bindMode", "\u76D1\u542C\u8303\u56F4", [
+        ["loopback", "\u4EC5\u672C\u673A\uFF08127.0.0.1\uFF09"],
+        ["all", "\u5C40\u57DF\u7F51\u4E0E VPN\uFF080.0.0.0\uFF09"],
+        ["interface", "\u6307\u5B9A\u7F51\u5361\u63A5\u53E3"]
+      ]);
+      card.append(createNode(
+        doc,
+        "small",
+        "agy-console-prompt-dialog-text",
+        "\u6307\u5B9A\u7F51\u5361\u63A5\u53E3\u4EC5\u76D1\u542C\u8BE5 IP\uFF0C\u540C\u5C40\u57DF\u7F51\u8BBE\u5907\u53EF\u76F4\u63A5\u8FDE\u63A5\u8BE5 IP\u3002\u5C40\u57DF\u7F51\u4E0E VPN\uFF080.0.0.0\uFF09\u540C\u65F6\u76D1\u542C\u6240\u6709 IPv4 \u7F51\u5361\u3002"
+      ));
+      mode.addEventListener("change", () => {
+        draft.bindMode = mode.value;
+        draft.bindHost = mode.value === "all" ? "0.0.0.0" : mode.value === "loopback" ? "127.0.0.1" : snapshot.candidates[0]?.address ?? "";
+        changed(true);
+      });
+      if (draft.bindMode === "interface") {
+        const host = select("bindHost", "\u7F51\u5361\u63A5\u53E3 IP", snapshot.candidates.map((c) => [c.address, c.label]));
+        host.addEventListener("change", () => {
+          draft.bindHost = host.value;
+          changed();
+        });
+      }
+      const port = input("port", "\u76D1\u542C\u7AEF\u53E3\uFF081024\u201365535\uFF09");
+      port.min = "1024";
+      port.max = "65535";
+      input("publicEndpoint", "\u5BF9\u5916\u914D\u5BF9\u5730\u5740\uFF08\u53EF\u9009\uFF09").placeholder = "\u7559\u7A7A\u81EA\u52A8\u63A8\u5BFC\uFF0C\u6216\u586B\u5199\u5BBF\u4E3B\u673A\u6620\u5C04\u5730\u5740\u3001\u53CD\u4EE3\u57DF\u540D";
+      const chips = createNode(doc, "div", "agy-console-local-chips");
+      for (const { address, label } of snapshot.candidates) {
+        const chip = createButton(doc, "agy-console-btn", label);
+        chip.disabled = busy;
+        chip.addEventListener("click", () => {
+          draft.publicEndpoint = "http://" + (address.includes(":") ? "[" + address + "]" : address) + ":" + draft.port;
+          if (draft.bindMode !== "all") {
+            draft.bindMode = "interface";
+            draft.bindHost = address;
+          }
+          changed(true);
+        });
+        chips.append(chip);
+      }
+      card.append(chips);
+      if (snapshot.isDocker) card.append(createNode(
+        doc,
+        "p",
+        "agy-console-prompt-dialog-text",
+        "Docker / NAS \u73AF\u5883\u8BF7\u786E\u4FDD\u5DF2\u6620\u5C04\u5BF9\u5E94\u5BB9\u5668\u7AEF\u53E3\uFF0C\u5E76\u5728\u300C\u5BF9\u5916\u914D\u5BF9\u5730\u5740\u300D\u586B\u5199\u5BBF\u4E3B\u673A\u53EF\u8BBF\u95EE\u5730\u5740\u3002"
+      ));
+    }
+    refresh();
+  };
+  const renderNodeDialogCard = (dialog) => {
+    const card = createNode(doc, "div", "agy-console-prompt-dialog agy-console-node-dialog");
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.dataset.agyNodeDialog = dialog.mode;
+    card.append(
+      createNode(
+        doc,
+        "div",
+        "agy-console-prompt-dialog-title",
+        dialog.local ? "\u7F16\u8F91\u672C\u5730\u8282\u70B9" : dialog.mode === "edit" ? "\u7F16\u8F91\u8FDC\u7AEF\u8282\u70B9" : "\u6DFB\u52A0\u8FDC\u7AEF\u8282\u70B9"
+      )
+    );
+    const endpointRaw = dialog.endpoint.trim();
+    const endpointCheck = endpointRaw ? classifyEndpointSecurity(endpointRaw) : null;
+    const pairingBox = createNode(doc, "div", "agy-console-node-pairing-box");
+    const pairingHead = createNode(doc, "div", "agy-console-node-pairing-head");
+    const pairingTitleLabel = createNode(
+      doc,
+      "label",
+      "agy-console-prompt-dialog-text",
+      "\u7C98\u8D34\u4E00\u952E\u914D\u5BF9\u4E32"
+    );
+    pairingTitleLabel.htmlFor = "agy-console-node-pairing-input";
+    if (dialog.local) {
+      pairingHead.append(createNode(doc, "span", "agy-console-prompt-dialog-text", "\u672C\u673A\u8282\u70B9\u914D\u5BF9\u4E32"));
+    } else pairingHead.append(pairingTitleLabel);
+    if (pairingExport && dialog.mode === "edit" && dialog.nodeId) {
+      const currentNow = now();
+      const exportArmed = !dialog.exportingPairing && nodeExportPairingArmedUntil > currentNow;
+      const exportRemainSec = exportArmed ? Math.max(1, Math.ceil((nodeExportPairingArmedUntil - currentNow) / 1e3)) : 0;
+      const exportBtnText = dialog.exportingPairing ? CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT : exportArmed ? CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT + "(" + String(exportRemainSec) + "s)" : CONSOLE_NODES_EXPORT_PAIRING_TEXT;
+      const exportBtn = createButton(
+        doc,
+        "agy-console-btn agy-console-node-pairing-export-btn" + (exportArmed ? " is-armed" : ""),
+        exportBtnText
+      );
+      exportBtn.dataset.agyAction = "node-dialog-export-pairing";
+      exportBtn.dataset.armed = exportArmed ? "true" : "false";
+      exportBtn.disabled = dialog.exportingPairing || dialog.saving || !!localExportHint(dialog.local);
+      exportBtn.addEventListener("click", () => {
+        void handleExportNodePairing();
+      });
+      nodeExportPairingButton = exportBtn;
+      const group = createNode(doc, "div", "agy-console-pairing-actions");
+      const reset = createButton(doc, "agy-console-btn agy-console-node-pairing-export-btn", "\u91CD\u7F6E\u914D\u5BF9\u4E32");
+      reset.dataset.agyAction = "node-dialog-rotate-secret";
+      reset.hidden = dialog.local ? !client?.rotateLocalNodeSecret : !dialog.canReset;
+      reset.addEventListener("click", () => {
+        if (!reset.disabled && !reset.hidden) void saveLocalOrResetPairing(dialog, true);
+      });
+      dialog.rotateButton = reset;
+      group.append(exportBtn, reset);
+      pairingHead.append(group);
+      paintNodeExportPairingButton();
+    }
+    pairingBox.append(pairingHead);
     card.append(pairingBox);
+    const fields = dialog.local?.draft ?? dialog;
     const nameLabel = createNode(doc, "label", "agy-console-node-field");
     nameLabel.append(createNode(doc, "span", "agy-console-prompt-dialog-text", "\u8282\u70B9\u540D\u79F0\uFF081~48 \u5B57\u7B26\uFF09"));
     const nameInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
     nameInput.type = "text";
     nameInput.maxLength = 48;
     nameInput.placeholder = "\u4F8B\u5982\uFF1AVPS-\u4E1C\u4EAC";
-    nameInput.value = dialog.name;
+    nameInput.value = fields.name;
     nameInput.dataset.agyNodeField = "name";
     nameInput.addEventListener("input", () => {
-      if (!nodeDialog) return;
-      nodeDialog.name = nameInput.value;
-      if (nodeDialog.error) {
-        nodeDialog.error = "";
-      }
+      fields.name = nameInput.value;
+      dialog.error = "";
     });
     nameLabel.append(nameInput);
-    card.append(nameLabel);
-    card.append(createNodeNoteField(doc, dialog));
-    const epLabel = createNode(doc, "label", "agy-console-node-field");
-    epLabel.append(createNode(doc, "span", "agy-console-prompt-dialog-text", "\u8282\u70B9\u5730\u5740\uFF08Endpoint\uFF09"));
-    const epInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
-    epInput.type = "text";
-    epInput.placeholder = "https://node.example.com \u6216 http://100.x.y.z:18767";
-    epInput.value = dialog.endpoint;
-    epInput.dataset.agyNodeField = "endpoint";
-    epInput.addEventListener("input", () => {
-      if (!nodeDialog) return;
-      const prevPublic = nodeDialog.endpoint.trim().length > 0 && (() => {
-        const r = classifyEndpointSecurity(nodeDialog.endpoint);
-        return r.ok && r.requiresInsecureConfirm;
-      })();
-      nodeDialog.endpoint = epInput.value;
-      const nextCheck = nodeDialog.endpoint.trim() ? classifyEndpointSecurity(nodeDialog.endpoint) : null;
-      const nextPublic = Boolean(nextCheck && nextCheck.ok && nextCheck.requiresInsecureConfirm);
-      if (!nextPublic) {
-        nodeDialog.allowInsecurePublicHttp = false;
-      }
-      if (prevPublic !== nextPublic || nextCheck && !nextCheck.ok) {
-        markNodeDialogDirty();
-        render();
-      }
-    });
-    epLabel.append(epInput);
-    card.append(epLabel);
-    if (endpointCheck && !endpointCheck.ok) {
-      const epErr = createNode(
+    const note = createNodeNoteField(doc, fields);
+    const noteInput = note.children[1];
+    if (dialog.local) noteInput.maxLength = 120;
+    nameInput.disabled = noteInput.disabled = dialog.saving || dialog.exportingPairing || !!(dialog.local && !dialog.local.draft);
+    card.append(nameLabel, note);
+    const hint = createNode(doc, "div", "agy-console-prompt-dialog-text", localExportHint(dialog.local));
+    const disarm = () => {
+      if (dialog !== nodeDialog) return;
+      clearNodeExportPairingArm();
+      hint.textContent = localExportHint(dialog.local);
+      hint.hidden = !hint.textContent;
+      paintNodeExportPairingButton();
+    };
+    card.addEventListener("input", disarm);
+    card.addEventListener("change", disarm);
+    nameInput.addEventListener("input", disarm);
+    noteInput.addEventListener("input", disarm);
+    if (dialog.local) {
+      card.classList.add("agy-console-local-editor");
+      hint.setAttribute("aria-live", "polite");
+      const result = createNode(doc, "div", "agy-console-local-result");
+      pairingBox.append(hint, result);
+      appendLocalFields(card, dialog, dialog.local, hint, result);
+    } else {
+      const pairingInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
+      pairingInput.id = "agy-console-node-pairing-input";
+      pairingInput.type = "text";
+      pairingInput.placeholder = "\u7C98\u8D34\u8282\u70B9\u4E00\u952E\u914D\u5BF9\u4E32\uFF08agy-node://v1/...\uFF09\uFF0C\u81EA\u52A8\u586B\u5145\u914D\u7F6E\u5E76\u6D4B\u8BD5\u8FDE\u63A5";
+      pairingInput.value = dialog.pairingUri;
+      pairingInput.autocomplete = "off";
+      pairingInput.spellcheck = false;
+      pairingInput.dataset.agyNodeField = "pairingUri";
+      const pairingErrEl = createNode(
         doc,
         "div",
-        "agy-console-prompt-dialog-error",
-        endpointCheck.message
+        "agy-console-node-pairing-error",
+        dialog.pairingError
       );
-      epErr.dataset.agyEndpointError = endpointCheck.code;
-      card.append(epErr);
-    } else if (endpointCheck && endpointCheck.ok && endpointCheck.requiresInsecureConfirm) {
-      const warnBox = createNode(doc, "div", "agy-console-node-public-http-warn");
-      warnBox.dataset.agyPublicHttpWarning = "true";
-      warnBox.append(
+      pairingErrEl.dataset.agyNodePairingError = "true";
+      pairingErrEl.hidden = !dialog.pairingError;
+      const caBadgeRow = createNode(doc, "div", "agy-console-node-ca-badge");
+      caBadgeRow.dataset.agyNodeCaBadge = "true";
+      caBadgeRow.hidden = !dialog.tlsCaPem.trim();
+      const caBadgeText = createNode(doc, "span", void 0, options.showCaPemWebViewHint ? "\u914D\u5BF9\u4E32\u542B CA \u8BC1\u4E66\uFF0CTT WebView \u9700\u7531\u7CFB\u7EDF\u4FE1\u4EFB\u8BE5\u8BC1\u4E66\u3002" : "\u5DF2\u5305\u542B\u8282\u70B9\u5185\u7F6E HTTPS \u8BC1\u4E66");
+      const caClearBtn = createButton(
+        doc,
+        "agy-console-node-ca-clear-btn",
+        "\u6E05\u9664\u5185\u7F6E\u8BC1\u4E66"
+      );
+      caClearBtn.dataset.agyAction = "clear-node-ca-pem";
+      caClearBtn.addEventListener("click", () => {
+        if (!nodeDialog) return;
+        disarm();
+        nodeDialog.tlsCaPem = "";
+        nodeDialog.tlsCaPemTouched = true;
+        caBadgeRow.hidden = true;
+      });
+      caBadgeRow.append(caBadgeText, caClearBtn);
+      let lastAppliedPairing = "";
+      const applyPairingUri = (rawValue) => {
+        if (!nodeDialog) return;
+        nodeDialog.pairingUri = rawValue;
+        const trimmed = rawValue.trim();
+        if (!trimmed) {
+          lastAppliedPairing = "";
+          nodeDialog.pairingError = "";
+          pairingErrEl.textContent = "";
+          pairingErrEl.hidden = true;
+          return;
+        }
+        if (trimmed === lastAppliedPairing) return;
+        const decoded = decodeRemoteNodePairingUri(trimmed);
+        if (!decoded.ok) {
+          lastAppliedPairing = "";
+          nodeDialog.pairingError = PAIRING_ERROR_SAFE_HINT;
+          pairingErrEl.textContent = PAIRING_ERROR_SAFE_HINT;
+          pairingErrEl.hidden = false;
+          return;
+        }
+        lastAppliedPairing = trimmed;
+        nodeDialog.name = decoded.payload.name || nodeDialog.name;
+        nodeDialog.endpoint = decoded.payload.endpoint;
+        nodeDialog.secret = decoded.payload.secret;
+        nodeDialog.tlsCaPem = decoded.payload.caPem ?? "";
+        nodeDialog.tlsCaPemTouched = true;
+        nodeDialog.pairingError = "";
+        nodeDialog.error = "";
+        pairingErrEl.textContent = "";
+        pairingErrEl.hidden = true;
+        caBadgeRow.hidden = !nodeDialog.tlsCaPem.trim();
+        nameInput.value = nodeDialog.name;
+        epInput.value = nodeDialog.endpoint;
+        secretInput.value = nodeDialog.secret;
+        void testNodeDialogDraft();
+      };
+      pairingInput.addEventListener("input", () => {
+        applyPairingUri(pairingInput.value);
+      });
+      pairingBox.append(pairingInput, pairingErrEl, caBadgeRow);
+      appendPairingResult(dialog, pairingBox);
+      const epLabel = createNode(doc, "label", "agy-console-node-field");
+      epLabel.append(createNode(doc, "span", "agy-console-prompt-dialog-text", "\u8282\u70B9\u5730\u5740\uFF08Endpoint\uFF09"));
+      const epInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
+      epInput.type = "text";
+      epInput.placeholder = "https://node.example.com \u6216 http://100.x.y.z:18767";
+      epInput.value = dialog.endpoint;
+      epInput.dataset.agyNodeField = "endpoint";
+      epInput.addEventListener("input", () => {
+        if (!nodeDialog) return;
+        const prevPublic = nodeDialog.endpoint.trim().length > 0 && (() => {
+          const r = classifyEndpointSecurity(nodeDialog.endpoint);
+          return r.ok && r.requiresInsecureConfirm;
+        })();
+        nodeDialog.endpoint = epInput.value;
+        const nextCheck = nodeDialog.endpoint.trim() ? classifyEndpointSecurity(nodeDialog.endpoint) : null;
+        const nextPublic = Boolean(nextCheck && nextCheck.ok && nextCheck.requiresInsecureConfirm);
+        if (!nextPublic) {
+          nodeDialog.allowInsecurePublicHttp = false;
+        }
+        if (prevPublic !== nextPublic || nextCheck && !nextCheck.ok) {
+          markNodeDialogDirty();
+          render();
+        }
+      });
+      epLabel.append(epInput);
+      card.append(epLabel);
+      if (endpointCheck && !endpointCheck.ok) {
+        const epErr = createNode(
+          doc,
+          "div",
+          "agy-console-prompt-dialog-error",
+          endpointCheck.message
+        );
+        epErr.dataset.agyEndpointError = endpointCheck.code;
+        card.append(epErr);
+      } else if (endpointCheck && endpointCheck.ok && endpointCheck.requiresInsecureConfirm) {
+        const warnBox = createNode(doc, "div", "agy-console-node-public-http-warn");
+        warnBox.dataset.agyPublicHttpWarning = "true";
+        warnBox.append(
+          createNode(
+            doc,
+            "p",
+            "agy-console-node-public-http-text",
+            "\u9AD8\u98CE\u9669\u63D0\u793A\uFF1A\u5F53\u524D\u5730\u5740\u4E3A\u516C\u7F51\u660E\u6587 HTTP\uFF0C\u8BBF\u95EE\u5BC6\u94A5\u4E0E\u5BF9\u8BDD\u6570\u636E\u5C06\u4EE5\u660E\u6587\u4F20\u8F93\u3002\u5EFA\u8BAE\u6539\u7528 HTTPS\u3001Tailscale / WireGuard \u79C1\u7F51\u6216 SSH \u96A7\u9053\u3002"
+          )
+        );
+        const checkLabel = createNode(doc, "label", "agy-console-node-public-http-check");
+        const checkInput = createNode(doc, "input");
+        checkInput.type = "checkbox";
+        checkInput.checked = dialog.allowInsecurePublicHttp;
+        checkInput.dataset.agyNodeField = "allowInsecurePublicHttp";
+        checkInput.addEventListener("change", () => {
+          if (!nodeDialog) return;
+          nodeDialog.allowInsecurePublicHttp = Boolean(checkInput.checked);
+          markNodeDialogDirty();
+          render();
+        });
+        checkLabel.append(
+          checkInput,
+          createNode(doc, "span", void 0, CONSOLE_NODES_PUBLIC_HTTP_CONFIRM_TEXT)
+        );
+        warnBox.append(checkLabel);
+        card.append(warnBox);
+      }
+      const secretLabel = createNode(doc, "label", "agy-console-node-field");
+      secretLabel.append(
         createNode(
           doc,
-          "p",
-          "agy-console-node-public-http-text",
-          "\u9AD8\u98CE\u9669\u63D0\u793A\uFF1A\u5F53\u524D\u5730\u5740\u4E3A\u516C\u7F51\u660E\u6587 HTTP\uFF0C\u8BBF\u95EE\u5BC6\u94A5\u4E0E\u5BF9\u8BDD\u6570\u636E\u5C06\u4EE5\u660E\u6587\u4F20\u8F93\u3002\u5EFA\u8BAE\u6539\u7528 HTTPS\u3001Tailscale / WireGuard \u79C1\u7F51\u6216 SSH \u96A7\u9053\u3002"
+          "span",
+          "agy-console-prompt-dialog-text",
+          dialog.mode === "edit" ? "\u8BBF\u95EE\u5BC6\u94A5\uFF08\u7559\u7A7A\u5219\u4FDD\u6301\u539F\u5BC6\u94A5\u4E0D\u53D8\uFF09" : "\u8BBF\u95EE\u5BC6\u94A5\uFF08nodeSecret\uFF09"
         )
       );
-      const checkLabel = createNode(doc, "label", "agy-console-node-public-http-check");
-      const checkInput = createNode(doc, "input");
-      checkInput.type = "checkbox";
-      checkInput.checked = dialog.allowInsecurePublicHttp;
-      checkInput.dataset.agyNodeField = "allowInsecurePublicHttp";
-      checkInput.addEventListener("change", () => {
+      const secretInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
+      secretInput.type = "password";
+      secretInput.placeholder = dialog.mode === "edit" ? "\u7559\u7A7A\u5219\u4FDD\u6301\u539F\u5BC6\u94A5\u4E0D\u53D8" : "\u7C98\u8D34\u8FDC\u7AEF\u751F\u6210\u7684 64 \u4F4D\u8BBF\u95EE\u5BC6\u94A5";
+      secretInput.value = dialog.secret;
+      secretInput.dataset.agyNodeField = "secret";
+      secretInput.addEventListener("input", () => {
         if (!nodeDialog) return;
-        nodeDialog.allowInsecurePublicHttp = Boolean(checkInput.checked);
-        markNodeDialogDirty();
-        render();
+        nodeDialog.secret = secretInput.value;
       });
-      checkLabel.append(
-        checkInput,
-        createNode(doc, "span", void 0, CONSOLE_NODES_PUBLIC_HTTP_CONFIRM_TEXT)
-      );
-      warnBox.append(checkLabel);
-      card.append(warnBox);
-    }
-    const secretLabel = createNode(doc, "label", "agy-console-node-field");
-    secretLabel.append(
-      createNode(
-        doc,
-        "span",
-        "agy-console-prompt-dialog-text",
-        dialog.mode === "edit" ? "\u8BBF\u95EE\u5BC6\u94A5\uFF08\u7559\u7A7A\u5219\u4FDD\u6301\u539F\u5BC6\u94A5\u4E0D\u53D8\uFF09" : "\u8BBF\u95EE\u5BC6\u94A5\uFF08nodeSecret\uFF09"
-      )
-    );
-    const secretInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
-    secretInput.type = "password";
-    secretInput.placeholder = dialog.mode === "edit" ? "\u7559\u7A7A\u5219\u4FDD\u6301\u539F\u5BC6\u94A5\u4E0D\u53D8" : "\u7C98\u8D34\u8FDC\u7AEF\u751F\u6210\u7684 64 \u4F4D\u8BBF\u95EE\u5BC6\u94A5";
-    secretInput.value = dialog.secret;
-    secretInput.dataset.agyNodeField = "secret";
-    secretInput.addEventListener("input", () => {
-      if (!nodeDialog) return;
-      nodeDialog.secret = secretInput.value;
-    });
-    secretLabel.append(secretInput);
-    card.append(secretLabel);
-    if (customCertificate) {
-      const caLabel = createNode(doc, "label", "agy-console-node-field");
-      caLabel.append(
-        createNode(doc, "span", "agy-console-prompt-dialog-text", "\u81EA\u5B9A\u4E49 CA \u8BC1\u4E66\u8DEF\u5F84\uFF08\u53EF\u9009\uFF09")
-      );
-      const caInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
-      caInput.type = "text";
-      caInput.placeholder = "\u7559\u7A7A\u4F7F\u7528\u7CFB\u7EDF\u4FE1\u4EFB\u6839\u8BC1\u4E66\uFF0C\u4F8B\u5982 /path/to/ca.pem";
-      caInput.value = dialog.tlsCaPath;
-      caInput.dataset.agyNodeField = "tlsCaPath";
-      caInput.addEventListener("input", () => {
-        if (!nodeDialog) return;
-        nodeDialog.tlsCaPath = caInput.value;
-      });
-      caLabel.append(caInput);
-      card.append(caLabel);
+      secretLabel.append(secretInput);
+      card.append(secretLabel);
+      if (customCertificate) {
+        const caLabel = createNode(doc, "label", "agy-console-node-field");
+        caLabel.append(
+          createNode(doc, "span", "agy-console-prompt-dialog-text", "\u81EA\u5B9A\u4E49 CA \u8BC1\u4E66\u8DEF\u5F84\uFF08\u53EF\u9009\uFF09")
+        );
+        const caInput = createNode(doc, "input", "agy-console-prompt-dialog-input");
+        caInput.type = "text";
+        caInput.placeholder = "\u7559\u7A7A\u4F7F\u7528\u7CFB\u7EDF\u4FE1\u4EFB\u6839\u8BC1\u4E66\uFF0C\u4F8B\u5982 /path/to/ca.pem";
+        caInput.value = dialog.tlsCaPath;
+        caInput.dataset.agyNodeField = "tlsCaPath";
+        caInput.addEventListener("input", () => {
+          if (!nodeDialog) return;
+          nodeDialog.tlsCaPath = caInput.value;
+        });
+        caLabel.append(caInput);
+        card.append(caLabel);
+      }
     }
     if (dialog.testResult) {
       const testBox = createNode(
         doc,
         "div",
         "agy-console-node-dialog-test " + (dialog.testResult.ok && dialog.testResult.reachable ? "is-ok" : "is-error"),
-        formatNodeTestStatusText(dialog.testResult)
+        formatNodeTestStatusText(dialog.testResult) + (dialog.local?.snapshot?.config.sharingEnabled ? " \xB7 \u5171\u4EAB\u7AEF\u53E3 " + dialog.local.snapshot.config.port + (dialog.local.snapshot.sharingActive ? " \u76D1\u542C\u4E2D" : " \u672A\u542F\u52A8") : "")
       );
       testBox.dataset.agyNodeTestResult = dialog.testResult.ok && dialog.testResult.reachable ? "ok" : "error";
       card.append(testBox);
@@ -9757,18 +10261,13 @@ function createConsoleModal(options = {}) {
       dialog.testing ? "\u6D4B\u8BD5\u4E2D\u2026" : "\u6D4B\u8BD5\u8FDE\u63A5"
     );
     testBtn.dataset.agyAction = "node-dialog-test";
-    testBtn.disabled = dialog.testing || dialog.saving;
+    testBtn.disabled = dialog.testing || dialog.saving || dialog.exportingPairing || !client?.testAcpNode;
     testBtn.addEventListener("click", () => {
+      clearNodeExportPairingArm();
+      paintNodeExportPairingButton();
       void testNodeDialogDraft();
     });
-    const cancelBtn = createButton(doc, "agy-console-btn", "\u53D6\u6D88");
-    cancelBtn.dataset.agyAction = "node-dialog-cancel";
-    cancelBtn.disabled = dialog.saving;
-    cancelBtn.addEventListener("click", () => {
-      clearNodeExportPairingArm();
-      nodeDialog = null;
-      render();
-    });
+    const cancelBtn = createNodeCancelButton(dialog);
     const saveBlockedBySecurity = Boolean(endpointCheck && !endpointCheck.ok) || Boolean(
       endpointCheck && endpointCheck.ok && endpointCheck.requiresInsecureConfirm && !dialog.allowInsecurePublicHttp
     );
@@ -9779,11 +10278,16 @@ function createConsoleModal(options = {}) {
       dialog.saving ? "\u4FDD\u5B58\u4E2D\u2026" : dialog.mode === "add" ? CONSOLE_NODES_SAVE_ONLY_TEXT : "\u4FDD\u5B58"
     );
     saveBtn.dataset.agyAction = "node-dialog-save";
-    saveBtn.disabled = dialog.saving || dialog.testing || saveBlockedBySecurity;
+    saveBtn.disabled = dialog.saving || dialog.testing || dialog.exportingPairing || saveBlockedBySecurity || !!(dialog.local && (!dialog.local.draft || !client?.updateLocalNodeSettings));
     saveBtn.addEventListener("click", () => {
-      void saveNodeDialog(false);
+      clearNodeExportPairingArm();
+      if (dialog.local) void saveLocalOrResetPairing(dialog, false);
+      else {
+        paintNodeExportPairingButton();
+        void saveNodeDialog(false);
+      }
     });
-    if (dialog.mode === "add" || nodeSaveMode === "save-and-activate" && dialog.nodeId !== activeNodeId) {
+    if (dialog.mode === "add" || !dialog.local && nodeSaveMode === "save-and-activate" && dialog.nodeId !== activeNodeId) {
       const saveActivateBtn = createButton(
         doc,
         "agy-console-btn" + (highlightActivate ? " is-primary" : ""),
@@ -9792,6 +10296,7 @@ function createConsoleModal(options = {}) {
       saveActivateBtn.dataset.agyAction = "node-dialog-save-activate";
       saveActivateBtn.disabled = dialog.saving || dialog.testing || saveBlockedBySecurity;
       saveActivateBtn.addEventListener("click", () => {
+        disarm();
         void saveNodeDialog(true);
       });
       if (dialog.mode === "add" && nodeSaveMode === "save-and-activate") actions.append(testBtn, cancelBtn, saveActivateBtn);
@@ -10345,6 +10850,8 @@ function createConsoleModal(options = {}) {
         clearUpgradeArm();
         leaveNodeView();
         advancedGroup = group;
+        if (group === "nodes" && !active2) void loadNodes();
+        if (group === "engine" && !lanAccess) void loadLanAccessStatus();
         render({ resetScroll: true });
       });
       pills.append(button);
@@ -10352,7 +10859,7 @@ function createConsoleModal(options = {}) {
     nav.append(pills);
     body.append(header, nav);
     if (advancedGroup === "engine") {
-      if (allowLanAccess) body.append(renderServiceCard());
+      if (allowLanAccess()) body.append(renderServiceCard());
       body.append(renderPrefillCompatCard());
       if (engineModeSwitch) body.append(renderEngineModeCard());
       return;
@@ -10401,9 +10908,18 @@ function createConsoleModal(options = {}) {
       const localHead = createNode(doc, "div", "agy-console-card-head agy-console-card-head-between");
       const localTitleGroup = createNode(doc, "div", "agy-console-node-title-group");
       localTitleGroup.append(
-        createNode(doc, "span", "agy-console-card-title", "\u672C\u5730\u8282\u70B9"),
+        createNode(doc, "span", "agy-console-card-title", localNodeState?.config.name || "\u672C\u5730\u8282\u70B9"),
         createNode(doc, "span", "agy-console-node-type-tag is-local", "\u672C\u5730")
       );
+      if (localNodeState?.config.note) {
+        localTitleGroup.append(createNode(doc, "span", "agy-console-node-type-tag agy-console-node-note", localNodeState.config.note));
+      }
+      const edit = !isLocalRemoteOnly() && (client?.getLocalNodeSettings || client?.updateLocalNodeSettings) ? createButton(doc, "agy-console-btn", "\u7F16\u8F91") : null;
+      if (edit) {
+        edit.dataset.agyAction = "node-edit";
+        edit.dataset.nodeId = LOCAL_NODE_ID2;
+        edit.addEventListener("click", () => void openLocalNodeDialog());
+      }
       const localStatusText = !localNodeAvailable ? "\u672C\u5730\u672A\u5B89\u88C5" : activeNodeId === LOCAL_NODE_ID2 ? "\u5F53\u524D\u4F7F\u7528\u4E2D" : "\u53EF\u7528";
       const localStatusTone = !localNodeAvailable ? "is-unavailable" : activeNodeId === LOCAL_NODE_ID2 ? "is-active" : "is-online";
       localHead.append(
@@ -10411,11 +10927,19 @@ function createConsoleModal(options = {}) {
         createNode(doc, "span", "agy-console-node-status-pill " + localStatusTone, localStatusText)
       );
       const localBody = createNode(doc, "div", "agy-console-card-body");
+      if (localNodeState?.config.sharingEnabled) {
+        localBody.append(createNode(
+          doc,
+          "div",
+          "agy-console-local-sharing",
+          localNodeState.sharingActive ? "\u5171\u4EAB\u4E2D \xB7 " + localNodeState.effectiveEndpoint : "\u5171\u4EAB\u672A\u542F\u52A8"
+        ));
+      }
       if (localAccountEmail) localBody.append(createNode(doc, "p", "agy-console-node-email", localAccountEmail));
       appendNodeUpdate(localBody, LOCAL_NODE_ID2, { compactUninstalledLocal: !localNodeAvailable });
       if (!localNodeAvailable) {
         const localInfo = versions.get(LOCAL_NODE_ID2);
-        const compactButtons = [];
+        const compactButtons = edit ? [edit] : [];
         const localUpdateBtn = updateButton(LOCAL_NODE_ID2);
         if (!localUpdateBtn.disabled) compactButtons.push(localUpdateBtn);
         const localRestartBtn = restartNodeButton(LOCAL_NODE_ID2);
@@ -10462,25 +10986,13 @@ function createConsoleModal(options = {}) {
         localSwitchBtn.dataset.nodeId = LOCAL_NODE_ID2;
         localSwitchBtn.disabled = activeNodeId === LOCAL_NODE_ID2 || !localNodeAvailable || Boolean(nodeSwitchBusyId);
         localSwitchBtn.addEventListener("click", () => {
-          void handleActivateNode(LOCAL_NODE_ID2, "\u672C\u5730\u8282\u70B9");
+          void handleActivateNode(LOCAL_NODE_ID2, localNodeState?.config.name || "\u672C\u5730\u8282\u70B9");
         });
-        const hideLocalAgyUpgrade = isLocalRemoteOnly();
-        if (hideLocalAgyUpgrade) {
-          localActions.append(
-            localTestBtn,
-            localSwitchBtn,
-            updateButton(LOCAL_NODE_ID2),
-            restartNodeButton(LOCAL_NODE_ID2)
-          );
-        } else {
-          localActions.append(
-            localTestBtn,
-            localSwitchBtn,
-            updateButton(LOCAL_NODE_ID2),
-            upgradeButton(LOCAL_NODE_ID2),
-            restartNodeButton(LOCAL_NODE_ID2)
-          );
-        }
+        localActions.append(localTestBtn);
+        if (edit) localActions.append(edit);
+        localActions.append(localSwitchBtn, updateButton(LOCAL_NODE_ID2));
+        if (!isLocalRemoteOnly()) localActions.append(upgradeButton(LOCAL_NODE_ID2));
+        localActions.append(restartNodeButton(LOCAL_NODE_ID2));
         localBody.append(localActions);
       }
       localCard.append(localHead, localBody);
@@ -10965,6 +11477,7 @@ function createConsoleModal(options = {}) {
     promptLoadedNodeKey = activeNodeId;
     promptConfig = safe.config;
     promptLibraryScopeDir = typeof safe.promptLibraryScopeDir === "string" ? safe.promptLibraryScopeDir.trim() : "";
+    promptGuardrailTextKnown = hasPromptPayloadField(payload, "guardrailText");
     promptGuardrailText = String(safe.guardrailText ?? "").trim();
     promptTailPending = safe.pendingManualTrigger === true;
     promptSysServerKnown = hasPromptPayloadField(
@@ -10999,7 +11512,7 @@ function createConsoleModal(options = {}) {
     } catch {
     }
   };
-  const loadPromptLayers = async (force = false) => {
+  const loadPromptLayers = async (force = false, loadOptions) => {
     if (disposed) return;
     if (!force && promptLoading) return;
     if (promptConfig && !force) return;
@@ -11012,7 +11525,7 @@ function createConsoleModal(options = {}) {
     const seq = ++promptLoadSeq;
     promptLoading = true;
     promptLoadError = "";
-    if (opened && activeTab === "prompts") render();
+    if (!loadOptions?.preserveRawDrafts && opened && activeTab === "prompts") render();
     let failure = "";
     const requestScope = promptScope;
     const chatKey = requestScope === "chat" ? promptScopeChatKey : "";
@@ -11022,6 +11535,10 @@ function createConsoleModal(options = {}) {
       if (disposed || seq !== promptLoadSeq) return;
       if (promptScope !== requestScope || requestScope === "chat" && promptScopeChatKey !== chatKey) {
         staleByChatSwitch = true;
+      } else if (loadOptions?.preserveRawDrafts === true && isPromptRawDirty()) {
+        const safe = payload ?? normalizeAcpPromptLayersPayload(null);
+        promptGuardrailTextKnown = hasPromptPayloadField(payload, "guardrailText");
+        promptGuardrailText = String(safe.guardrailText ?? "").trim();
       } else {
         applyPromptPayload(payload);
       }
@@ -11036,7 +11553,7 @@ function createConsoleModal(options = {}) {
       return;
     }
     promptLoadError = failure;
-    if (opened && activeTab === "prompts") render();
+    if (opened && activeTab === "prompts") renderPreservingEditingFocus();
   };
   const applyDefaultPromptScope = () => {
     const activeKey = resolvePromptActiveChatKey();
@@ -11054,6 +11571,16 @@ function createConsoleModal(options = {}) {
     promptConfig = null;
     promptLoaded = promptLoading = promptSaving = false;
     promptLoadError = promptLibraryScopeDir = promptGuardrailText = "";
+    promptGuardrailTextKnown = false;
+    nodePromptProfile = null;
+    nodePromptProfileLoading = nodePromptProfileSaving = false;
+    nodePromptProfileError = "";
+    nodePromptProfileNotice = null;
+    nodePromptProfileDialog = null;
+    nodePromptProfileLoadSeq += 1;
+    nodePromptProfileSaveSeq += 1;
+    nodePromptProfileLoading = false;
+    nodePromptProfileSaving = false;
     promptNotice = promptRawNotice = null;
     promptScopeOptions = [];
     promptRecentChats = [];
@@ -11079,8 +11606,165 @@ function createConsoleModal(options = {}) {
     invalidatePromptLayers();
     return false;
   }
+  const stopNodePromptProfileForegroundSync = () => {
+    if (nodePromptProfileRefreshTimer !== null) {
+      clearTimeout(nodePromptProfileRefreshTimer);
+      nodePromptProfileRefreshTimer = null;
+    }
+  };
+  const scheduleNodePromptProfileForegroundSync = () => {
+    if (nodePromptProfileRefreshTimer !== null || disposed || !opened || activeTab !== "prompts" || !client || typeof client.getNodePromptProfile !== "function") {
+      return;
+    }
+    nodePromptProfileRefreshTimer = setTimeout(() => {
+      nodePromptProfileRefreshTimer = null;
+      if (disposed || !opened || activeTab !== "prompts") return;
+      const isDocHidden = doc.hidden === true;
+      if (!isDocHidden && !nodePromptProfileSaving && !nodePromptProfileDialog && !promptDialog && !promptUnsavedOpen) {
+        void loadNodePromptProfile(false, true);
+      }
+      scheduleNodePromptProfileForegroundSync();
+    }, 5e3);
+    nodePromptProfileRefreshTimer.unref?.();
+  };
+  const applyIncomingNodePromptProfile = (raw, sourceNodeId, allowClear = false) => {
+    if (!raw) {
+      if (!allowClear || !nodePromptProfile) return false;
+      nodePromptProfile = null;
+      return true;
+    }
+    const normalized = normalizeNodePromptProfileSnapshot(raw);
+    if (!normalized) return false;
+    const trimmedSource = typeof sourceNodeId === "string" ? sourceNodeId.trim() : "";
+    const trimmedPayloadNode = typeof normalized.nodeId === "string" ? normalized.nodeId.trim() : "";
+    if (activeNodeId && trimmedSource && trimmedSource !== activeNodeId) {
+      return false;
+    }
+    if (activeNodeId && trimmedPayloadNode && trimmedPayloadNode !== activeNodeId) {
+      return false;
+    }
+    if (trimmedSource && trimmedPayloadNode && trimmedSource !== trimmedPayloadNode) {
+      return false;
+    }
+    const nextWithNode = {
+      ...normalized,
+      ...activeNodeId ? { nodeId: activeNodeId } : {}
+    };
+    const prev = nodePromptProfile;
+    if (prev && prev.supported && nextWithNode.supported && prev.nodeId === nextWithNode.nodeId && nextWithNode.revision < prev.revision) {
+      return false;
+    }
+    if (prev && Object.keys(nextWithNode).every(
+      (key) => prev[key] === nextWithNode[key]
+    ) && prev.nodeId === nextWithNode.nodeId) return false;
+    const tierChanged = Boolean(
+      prev && prev.nodeId === nextWithNode.nodeId && (prev.effectiveTier !== nextWithNode.effectiveTier || prev.tier !== nextWithNode.tier)
+    );
+    nodePromptProfile = nextWithNode;
+    nodePromptProfileError = "";
+    if (tierChanged && promptLoaded && !isPromptRawDirty()) {
+      void loadPromptLayers(true, { preserveRawDrafts: true });
+    }
+    return true;
+  };
+  const loadNodePromptProfile = async (force = false, silent = false) => {
+    if (disposed) return;
+    const fetcher = client && typeof client.getNodePromptProfile === "function" ? client.getNodePromptProfile : null;
+    if (!fetcher) return;
+    if (!force && nodePromptProfileLoading) return;
+    if (silent && nodePromptProfileSilentInFlight) return;
+    if (silent) nodePromptProfileSilentInFlight = true;
+    let changed = false;
+    const targetNodeId = activeNodeId;
+    const seq = ++nodePromptProfileLoadSeq;
+    if (!silent) {
+      nodePromptProfileLoading = true;
+      nodePromptProfileError = "";
+      if (opened && activeTab === "prompts") render();
+    }
+    try {
+      const res = await fetcher(targetNodeId || void 0);
+      if (disposed || seq !== nodePromptProfileLoadSeq || targetNodeId !== activeNodeId) return;
+      if (res.ok && res.promptProfile) {
+        changed = applyIncomingNodePromptProfile(res.promptProfile, targetNodeId, false);
+      } else if (!silent) {
+        nodePromptProfileError = typeof res.error === "string" && res.error.trim() || "\u8BFB\u53D6\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u5931\u8D25\u3002";
+      }
+    } catch {
+      if (disposed || seq !== nodePromptProfileLoadSeq || targetNodeId !== activeNodeId) return;
+      if (!silent) nodePromptProfileError = "\u8BFB\u53D6\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002";
+    } finally {
+      if (silent) nodePromptProfileSilentInFlight = false;
+      if (!disposed && seq === nodePromptProfileLoadSeq) {
+        if (!silent) nodePromptProfileLoading = false;
+        if (opened && activeTab === "prompts") {
+          if (!silent) render();
+          else if (changed) renderPreservingEditingFocus();
+        }
+      }
+    }
+  };
+  const submitNodePromptProfileUpdate = async (nodeId, expectedRevision, patch) => {
+    if (disposed || nodePromptProfileSaving) return;
+    const updater = client && typeof client.updateNodePromptProfile === "function" ? client.updateNodePromptProfile : null;
+    if (!updater) {
+      nodePromptProfileNotice = { tone: "error", text: "\u5F53\u524D\u5BA2\u6237\u7AEF\u6682\u4E0D\u652F\u6301\u4FEE\u6539\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u3002" };
+      render();
+      return;
+    }
+    if (nodeId && activeNodeId && nodeId !== activeNodeId) {
+      nodePromptProfileNotice = { tone: "error", text: "\u6D3B\u8DC3\u8FD0\u884C\u8282\u70B9\u5DF2\u5207\u6362\uFF0C\u5DF2\u53D6\u6D88\u672C\u6B21\u4FEE\u6539\u5E76\u5237\u65B0\u6700\u65B0\u72B6\u6001\u3002" };
+      void loadNodePromptProfile(true);
+      render();
+      return;
+    }
+    const seq = ++nodePromptProfileSaveSeq;
+    nodePromptProfileSaving = true;
+    nodePromptProfileNotice = null;
+    render();
+    try {
+      const res = await updater({
+        ...nodeId ? { nodeId } : {},
+        expectedRevision,
+        ...patch
+      });
+      if (disposed || seq !== nodePromptProfileSaveSeq) return;
+      if (res.errorCode !== "NODE_MISMATCH" && res.promptProfile) {
+        applyIncomingNodePromptProfile(res.promptProfile, nodeId, false);
+      }
+      if (res.ok) {
+        const tierLabel = nodePromptProfile?.tier === "exclude_default" ? "\u7B2C\u4E09\u6863\uFF08excludeDefaultComponents\uFF09" : nodePromptProfile?.tier === "narrative" ? "\u7B2C\u4E8C\u6863\uFF08\u7CBE\u7B80\u5DE5\u5177 Agent\uFF09" : "\u7B2C\u4E00\u6863\uFF08\u5B98\u65B9\u9ED8\u8BA4\u5B8C\u6574 Agent\uFF09";
+        const suffix = res.processRestarted ? "\u8282\u70B9\u5DF2\u91CD\u542F\u5355 ACP \u5B50\u8FDB\u7A0B\uFF0C\u4E0B\u4E00\u8F6E\u81EA\u52A8\u6309\u65B0\u6863\u4F4D\u65B0\u5EFA\u4F1A\u8BDD\u3002" : res.sessionResetRequired ? "\u8282\u70B9\u5DF2\u786E\u8BA4\uFF0C\u4E0B\u4E00\u8F6E\u81EA\u52A8\u6309\u65B0\u6863\u4F4D\u65B0\u5EFA\u4F1A\u8BDD\u3002" : "\u8282\u70B9\u5DF2\u786E\u8BA4\u5E76\u540C\u6B65\u4FDD\u5B58\u3002";
+        nodePromptProfileNotice = {
+          tone: "ok",
+          text: (patch.restoreDefault ? "\u5DF2\u6062\u590D\u7B2C\u4E00\u6863\u5E76\u91CD\u65B0\u9501\u5B9A\u9AD8\u98CE\u9669\u6863\uFF1B" : "\u5F53\u524D\u8282\u70B9\u5DF2\u5207\u6362\u4E3A" + tierLabel + "\uFF1B") + suffix
+        };
+        if (promptLoaded && !isPromptRawDirty() && (res.processRestarted || res.sessionResetRequired)) {
+          void loadPromptLayers(true, { preserveRawDrafts: true });
+        }
+      } else {
+        const msg = res.errorCode === "NODE_MISMATCH" ? "\u6D3B\u8DC3\u8FD0\u884C\u8282\u70B9\u5DF2\u5207\u6362\uFF0C\u5DF2\u53D6\u6D88\u672C\u6B21\u4FEE\u6539\u5E76\u5237\u65B0\u8282\u70B9\u5217\u8868\u3002" : res.errorCode === "REVISION_CONFLICT" ? "\u8282\u70B9\u6863\u4F4D\u5DF2\u88AB\u5176\u4ED6\u5BA2\u6237\u7AEF\u66F4\u65B0\uFF0C\u5DF2\u81EA\u52A8\u5237\u65B0\u6700\u65B0\u72B6\u6001\uFF0C\u8BF7\u786E\u8BA4\u540E\u518D\u8BD5\u3002" : typeof res.error === "string" && res.error.trim() || "\u66F4\u65B0\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u5931\u8D25\u3002";
+        nodePromptProfileNotice = { tone: "error", text: msg };
+        if (res.errorCode === "NODE_MISMATCH") {
+          void loadNodes();
+        } else if (res.errorCode === "REVISION_CONFLICT" && !res.promptProfile) {
+          void loadNodePromptProfile(true);
+        }
+      }
+    } catch {
+      if (disposed || seq !== nodePromptProfileSaveSeq) return;
+      nodePromptProfileNotice = { tone: "error", text: "\u66F4\u65B0\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u8282\u70B9\u8FDE\u901A\u6027\u3002" };
+    } finally {
+      if (!disposed && seq === nodePromptProfileSaveSeq) {
+        nodePromptProfileSaving = false;
+        if (opened && activeTab === "prompts") render();
+      }
+    }
+  };
   const ensurePromptLayersLoaded = () => {
     refreshPromptRecentChats();
+    void loadNodePromptProfile(true);
+    scheduleNodePromptProfileForegroundSync();
     if (promptLoading || promptConfig || promptLoadError) return;
     if (!promptScopeUserPinned) applyDefaultPromptScope();
     void loadPromptLayers();
@@ -11164,6 +11848,7 @@ function createConsoleModal(options = {}) {
     }
     closePromptInfo();
     promptUnsavedOpen = false;
+    nodePromptProfileDialog = null;
     promptUnsavedError = "";
     promptPassthroughConfirm = { section, apply };
     if (opened && activeTab === "prompts") render();
@@ -11659,6 +12344,7 @@ function createConsoleModal(options = {}) {
     if (disposed) return;
     if (choice === "cancel") {
       promptUnsavedOpen = false;
+      nodePromptProfileDialog = null;
       promptUnsavedError = "";
       promptPendingLeave = null;
       render();
@@ -11668,6 +12354,7 @@ function createConsoleModal(options = {}) {
       promptRawTakeover = false;
       resetPromptRawDrafts();
       promptUnsavedOpen = false;
+      nodePromptProfileDialog = null;
       promptUnsavedError = "";
       const action = promptPendingLeave;
       promptPendingLeave = null;
@@ -11687,6 +12374,7 @@ function createConsoleModal(options = {}) {
       promptRawTakeover = false;
       resetPromptRawDrafts();
       promptUnsavedOpen = false;
+      nodePromptProfileDialog = null;
       promptUnsavedError = "";
       const action = promptPendingLeave;
       promptPendingLeave = null;
@@ -11821,7 +12509,10 @@ function createConsoleModal(options = {}) {
     if (!lines || lines.length === 0) return;
     promptInfoKey = section;
     promptInfoPinned = pinned === true;
-    promptInfoPopover.classList.toggle("is-wide", section === "toolPrompts");
+    promptInfoPopover.classList.toggle(
+      "is-wide",
+      section === "toolPrompts" || section === "builtinProfile"
+    );
     promptInfoBody.replaceChildren(
       ...lines.map((line) => {
         let extraClass = "";
@@ -11905,7 +12596,7 @@ function createConsoleModal(options = {}) {
     let node = target;
     let guard = 0;
     while (node && guard < 12) {
-      if (node.getAttribute?.("data-agy-action") === CONSOLE_PROMPTS_ACTIONS.info || node.getAttribute?.("data-agy-action") === CONSOLE_PROMPTS_ACTIONS.toolInfo) {
+      if (node.getAttribute?.("data-agy-action") === CONSOLE_PROMPTS_ACTIONS.info || node.getAttribute?.("data-agy-action") === CONSOLE_PROMPTS_ACTIONS.toolInfo || node.getAttribute?.("data-agy-action") === CONSOLE_PROMPTS_ACTIONS.builtinInfo) {
         return;
       }
       node = node.parentElement ?? null;
@@ -11914,12 +12605,12 @@ function createConsoleModal(options = {}) {
     closePromptInfo();
   };
   attach(doc, "click", onPromptDocumentClick);
-  const promptInfoLabel = (section) => section === "toolPrompts" ? "\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\uFF08read_file\uFF09" : promptSectionName(section);
+  const promptInfoLabel = (section) => section === "toolPrompts" ? "\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\uFF08read_file\uFF09" : section === "builtinProfile" ? "\u5B98\u65B9\u5185\u7F6E\u63D0\u793A\u8BCD\u4E0E Agent \u6863\u4F4D" : promptSectionName(section);
   const renderPromptInfoButton = (section) => {
     const button = createButton(doc, "agy-console-info-btn", "");
     button.setAttribute(
       "data-agy-action",
-      section === "toolPrompts" ? CONSOLE_PROMPTS_ACTIONS.toolInfo : CONSOLE_PROMPTS_ACTIONS.info
+      section === "toolPrompts" ? CONSOLE_PROMPTS_ACTIONS.toolInfo : section === "builtinProfile" ? CONSOLE_PROMPTS_ACTIONS.builtinInfo : CONSOLE_PROMPTS_ACTIONS.info
     );
     button.setAttribute("data-info-key", section);
     button.setAttribute(
@@ -12026,14 +12717,14 @@ function createConsoleModal(options = {}) {
       syncPromptDialogCount();
     });
     card.append(contentInput);
-    const count = createNode(
+    const count2 = createNode(
       doc,
       "div",
       "agy-console-prompt-dialog-count" + (dialog.section === "agents" && promptDialogAgentsBytes(dialog) > AGENTS_MD_MAX_BYTES ? " is-over" : ""),
       formatPromptDialogCount(dialog)
     );
-    promptDialogCountNode = count;
-    card.append(count);
+    promptDialogCountNode = count2;
+    card.append(count2);
     const error = createNode(
       doc,
       "div",
@@ -12709,6 +13400,72 @@ function createConsoleModal(options = {}) {
     card.append(actions);
     return card;
   };
+  const renderNodePromptProfileDialogCard = (dlg) => {
+    const card = createNode(
+      doc,
+      "div",
+      "agy-console-prompt-dialog agy-console-profile-dialog" + (dlg.tone === "warn" ? " is-warn" : " is-danger")
+    );
+    card.dataset.promptProfileDialog = dlg.tone;
+    card.append(createNode(doc, "h4", "agy-console-profile-dialog-title", dlg.title));
+    card.append(createNode(doc, "div", "agy-console-profile-dialog-alert", dlg.alert));
+    const list = createNode(doc, "ul", "agy-console-profile-dialog-list");
+    for (const bullet of dlg.bullets) {
+      const li = createNode(doc, "li", "");
+      const strong = createNode(doc, "strong", "", bullet.head + "\uFF1A");
+      li.append(strong, createNode(doc, "span", "", bullet.body));
+      list.append(li);
+    }
+    card.append(list);
+    const confirmBtn = createNode(
+      doc,
+      "button",
+      "agy-console-btn " + (dlg.tone === "warn" ? "is-primary" : "is-danger"),
+      dlg.confirmText
+    );
+    confirmBtn.type = "button";
+    confirmBtn.dataset.profileDialogAction = "confirm";
+    const syncConfirmDisabled = () => {
+      confirmBtn.disabled = dlg.checks.length > 0 && !dlg.checked.every(Boolean);
+    };
+    const checkWrap = createNode(doc, "div", "agy-console-profile-dialog-checks");
+    dlg.checks.forEach((text, idx) => {
+      const label = createNode(doc, "label", "agy-console-profile-check");
+      const input = createNode(doc, "input", "");
+      input.type = "checkbox";
+      input.checked = dlg.checked[idx] === true;
+      input.dataset.profileCheckIndex = String(idx);
+      attach(input, "change", () => {
+        dlg.checked[idx] = input.checked === true;
+        syncConfirmDisabled();
+      });
+      label.append(input, createNode(doc, "span", "", text));
+      checkWrap.append(label);
+    });
+    card.append(checkWrap);
+    syncConfirmDisabled();
+    const actions = createNode(doc, "div", "agy-console-prompt-dialog-actions");
+    const cancelBtn = createNode(doc, "button", "agy-console-btn", "\u53D6\u6D88");
+    cancelBtn.type = "button";
+    cancelBtn.dataset.profileDialogAction = "cancel";
+    attach(cancelBtn, "click", () => {
+      nodePromptProfileDialog = null;
+      render();
+    });
+    attach(confirmBtn, "click", () => {
+      if (confirmBtn.disabled) return;
+      const snapshot = dlg;
+      nodePromptProfileDialog = null;
+      void submitNodePromptProfileUpdate(
+        snapshot.nodeId,
+        snapshot.expectedRevision,
+        snapshot.patch
+      );
+    });
+    actions.append(cancelBtn, confirmBtn);
+    card.append(actions);
+    return card;
+  };
   const renderPromptOverlay = () => {
     const activeNodeDialog = nodeDialog;
     if (activeNodeDialog && renderedNodeDialogRevision === nodeDialogRevision && promptOverlay.dataset.open === "true") {
@@ -12720,12 +13477,13 @@ function createConsoleModal(options = {}) {
     nodeExportPairingButton = null;
     renderedNodeDialogRevision = -1;
     promptOverlay.replaceChildren();
+    const profileDialog = nodePromptProfileDialog;
     const dialog = promptDialog;
     const toolDialog = promptToolDialog;
     const toolImport = promptToolImportDialog;
     const unsaved = promptUnsavedOpen;
     const passthrough = promptPassthroughConfirm;
-    const visible = Boolean(activeNodeDialog) || Boolean(passthrough) || Boolean(dialog) || Boolean(toolDialog) || Boolean(toolImport) || unsaved;
+    const visible = Boolean(activeNodeDialog) || Boolean(profileDialog) || Boolean(passthrough) || Boolean(dialog) || Boolean(toolDialog) || Boolean(toolImport) || unsaved;
     promptOverlay.classList.toggle("agy-hidden", !visible);
     promptOverlay.dataset.open = visible ? "true" : "false";
     if (!visible) return;
@@ -12735,6 +13493,8 @@ function createConsoleModal(options = {}) {
     if (activeNodeDialog) {
       promptOverlay.append(renderNodeDialogCard(activeNodeDialog));
       renderedNodeDialogRevision = nodeDialogRevision;
+    } else if (profileDialog) {
+      promptOverlay.append(renderNodePromptProfileDialogCard(profileDialog));
     } else if (passthrough) {
       promptOverlay.append(renderPromptPassthroughConfirmCard(passthrough));
     } else if (unsaved) {
@@ -12753,6 +13513,7 @@ function createConsoleModal(options = {}) {
     const item = mode === "edit" ? promptItems(section).find((entry) => entry.id === itemId) ?? null : null;
     if (mode === "edit" && !item) return;
     promptUnsavedOpen = false;
+    nodePromptProfileDialog = null;
     promptUnsavedError = "";
     promptDialog = {
       mode,
@@ -13317,7 +14078,7 @@ function createConsoleModal(options = {}) {
     row.append(text, toggle);
     return row;
   };
-  const renderPromptSubBlock = (title2, count) => {
+  const renderPromptSubBlock = (title2, count2) => {
     const block = createNode(doc, "div", "agy-console-prompt-subblock");
     const head2 = createNode(doc, "div", "agy-console-prompt-subhead");
     head2.append(
@@ -13326,7 +14087,7 @@ function createConsoleModal(options = {}) {
         doc,
         "span",
         "agy-console-prompt-subcount",
-        "(" + String(count) + ")"
+        "(" + String(count2) + ")"
       )
     );
     const list = createNode(doc, "div", "agy-console-prompt-sub-list");
@@ -13374,12 +14135,12 @@ function createConsoleModal(options = {}) {
     panel.append(refs.block, own.block);
     return panel;
   };
-  const renderPromptGuardBox = () => createNode(
-    doc,
-    "div",
-    "agy-console-prompt-guard",
-    promptGuardrailText || CONSOLE_PROMPTS_GUARD_FALLBACK_TEXT
-  );
+  const renderPromptGuardBox = () => {
+    const hasEnabledTools = promptConfig ? getEnabledToolPrompts(promptConfig.toolPrompts).length > 0 : false;
+    const isTier3Omitted = nodePromptProfile?.supported === true && nodePromptProfile.effectiveTier === "exclude_default" && !hasEnabledTools && promptGuardrailTextKnown && !promptGuardrailText;
+    const text = isTier3Omitted ? "\u5F53\u524D\u8282\u70B9\u5904\u4E8E\u7B2C\u4E09\u6863\uFF08excludeDefaultComponents\uFF09\u4E14\u672A\u542F\u7528\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\uFF0C\u5DF2\u7701\u7565\u5185\u7F6E 3 \u884C\u53D9\u4E8B\u62A4\u680F\u3002" : promptGuardrailText || CONSOLE_PROMPTS_GUARD_FALLBACK_TEXT;
+    return createNode(doc, "div", "agy-console-prompt-guard", text);
+  };
   const renderPromptRawPanel = (section) => {
     const panel = createNode(doc, "section", "agy-console-prompt-raw-panel");
     panel.dataset.promptSection = section;
@@ -14009,6 +14770,535 @@ function createConsoleModal(options = {}) {
     panel.append(list);
     return panel;
   };
+  const renderProfileSpecRows = (specs) => {
+    const list = createNode(doc, "div", "agy-console-profile-spec-list");
+    for (const item of specs) {
+      const row = createNode(doc, "div", "agy-console-profile-spec-row");
+      row.append(createNode(doc, "span", "agy-console-profile-spec-key", item.label));
+      const valClass = "agy-console-profile-spec-val" + (item.mono ? " is-mono" : "") + (item.tone ? " is-" + item.tone : "");
+      row.append(createNode(doc, "span", valClass, item.value));
+      list.append(row);
+    }
+    return list;
+  };
+  const renderNodePromptProfileCard = () => {
+    const canFetch = Boolean(client && typeof client.getNodePromptProfile === "function");
+    if (!canFetch && !nodePromptProfile) return null;
+    const panel = createNode(doc, "section", "agy-console-card agy-console-profile-card");
+    panel.id = "agy-console-node-prompt-profile";
+    const profile = nodePromptProfile;
+    const nodeLabel2 = activeNodeName || (activeNodeId === LOCAL_NODE_ID2 ? "\u672C\u5730\u8282\u70B9" : activeNodeId || "\u5F53\u524D\u8282\u70B9");
+    const head2 = createNode(doc, "div", "agy-console-profile-head");
+    const titleGroup2 = createNode(doc, "div", "agy-console-profile-title-group");
+    titleGroup2.append(createNode(doc, "h4", "agy-console-profile-title", "\u5B98\u65B9\u63D0\u793A\u8BCD\u4E0E Agent \u6863\u4F4D"));
+    titleGroup2.append(renderPromptInfoButton("builtinProfile"));
+    if (profile) {
+      if (!profile.supported || profile.degradedReason === "custom_args") {
+        const statusText2 = !profile.supported ? "\u65E7\u7248\u8282\u70B9\uFF08\u4E0D\u652F\u6301\uFF09" : "\u5916\u90E8\u81EA\u5B9A\u4E49\u53C2\u6570\uFF08\u53EA\u8BFB\uFF09";
+        titleGroup2.append(
+          createNode(doc, "span", "agy-console-profile-badge is-warn", statusText2)
+        );
+      }
+      titleGroup2.append(
+        createNode(
+          doc,
+          "span",
+          "agy-console-profile-badge is-muted",
+          "\u8282\u70B9\uFF1A" + nodeLabel2 + " \xB7 v" + String(profile.revision)
+        )
+      );
+    }
+    const headActions2 = createNode(doc, "div", "agy-console-profile-head-actions");
+    if (canFetch) {
+      const refreshBtn = createNode(
+        doc,
+        "button",
+        "agy-console-btn agy-console-btn-sm",
+        nodePromptProfileLoading ? "\u5237\u65B0\u4E2D\u2026" : "\u5237\u65B0\u72B6\u6001"
+      );
+      refreshBtn.type = "button";
+      refreshBtn.disabled = nodePromptProfileLoading || nodePromptProfileSaving;
+      attach(refreshBtn, "click", () => {
+        void loadNodePromptProfile(true);
+      });
+      headActions2.append(refreshBtn);
+    }
+    const isModifiedFromDefault = Boolean(
+      profile && profile.supported && profile.writable && (profile.tier !== "official_default" || profile.riskUnlocked || profile.excludeDefaultConfirmed)
+    );
+    if (isModifiedFromDefault && profile) {
+      const restoreBtn = createNode(
+        doc,
+        "button",
+        "agy-console-btn agy-console-btn-sm",
+        "\u6062\u590D\u9ED8\u8BA4\u5E76\u91CD\u65B0\u9501\u5B9A"
+      );
+      restoreBtn.type = "button";
+      restoreBtn.dataset.profileAction = "restore-default";
+      restoreBtn.disabled = nodePromptProfileSaving;
+      attach(restoreBtn, "click", () => {
+        void submitNodePromptProfileUpdate(activeNodeId, profile.revision, {
+          restoreDefault: true
+        });
+      });
+      headActions2.append(restoreBtn);
+    }
+    head2.append(titleGroup2, headActions2);
+    panel.append(head2);
+    const leadRow = createNode(doc, "div", "agy-console-profile-lead");
+    leadRow.append(
+      createNode(doc, "span", "agy-console-profile-lead-tag", "\u4E0D\u61C2\u522B\u52A8"),
+      createNode(
+        doc,
+        "span",
+        "agy-console-profile-lead-text",
+        "\u9ED8\u8BA4\u8BBE\u7F6E\uFF08\u7B2C\u4E00\u6863\uFF09\u6700\u5B89\u5168\u3002\u6309\u8282\u70B9\u72EC\u7ACB\u4FDD\u5B58\uFF08\u5F53\u524D\u8282\u70B9\uFF1A" + nodeLabel2 + "\uFF09\uFF0C\u8FDE\u63A5\u540C\u4E00\u8282\u70B9\u7684\u5168\u90E8 ST \u4E0E TT \u5BA2\u6237\u7AEF\u4F1A\u540C\u6B65\u751F\u6548\u3002\u70B9\u51FB\u6807\u9898\u65C1\u7684\u8BF4\u660E\u56FE\u6807\u53EF\u67E5\u770B\u5B8C\u6574\u539F\u56E0\u4E0E\u673A\u5236\u3002"
+      )
+    );
+    panel.append(leadRow);
+    if (nodePromptProfileLoading && !profile) {
+      panel.append(createNode(doc, "p", "agy-console-hint", "\u6B63\u5728\u8BFB\u53D6\u5F53\u524D\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u2026"));
+      return panel;
+    }
+    if (nodePromptProfileError && !profile) {
+      panel.append(createNode(doc, "p", "agy-console-error", nodePromptProfileError));
+      return panel;
+    }
+    if (!profile) return panel;
+    if (nodePromptProfileNotice) {
+      panel.append(
+        createNode(
+          doc,
+          "div",
+          "agy-console-profile-notice " + (nodePromptProfileNotice.tone === "ok" ? "is-ok" : "is-error"),
+          nodePromptProfileNotice.text
+        )
+      );
+    }
+    if (!profile.supported || profile.degradedReason === "legacy_node") {
+      panel.append(
+        createNode(
+          doc,
+          "div",
+          "agy-console-profile-banner is-warn",
+          "\u5F53\u524D\u8282\u70B9\u7248\u672C\u8F83\u65E7\uFF0C\u4E0D\u652F\u6301\u63D0\u793A\u8BCD\u6863\u4F4D\u7BA1\u7406\uFF0C\u5B9E\u9645\u53EF\u80FD\u4ECD\u8FD0\u884C\u65E7\u7248\u7CBE\u7B80 Agent\uFF08\u65E0\u6CD5\u786E\u8BA4\u5DF2\u56DE\u9000\u81F3\u5B98\u65B9\u7B2C\u4E00\u6863\uFF09\u3002\u8BF7\u5148\u5347\u7EA7\u6216\u91CD\u542F\u8BE5\u8282\u70B9\u3002"
+        )
+      );
+      return panel;
+    }
+    if (profile.degradedReason === "custom_args") {
+      panel.append(
+        createNode(
+          doc,
+          "div",
+          "agy-console-profile-banner is-warn",
+          "\u5F53\u524D\u8282\u70B9\u914D\u7F6E\u4E86\u81EA\u5B9A\u4E49 acpArgs\uFF0C\u6863\u4F4D\u5F00\u5173\u5904\u4E8E\u53EA\u8BFB\u72B6\u6001\u4E14\u4E0D\u4F1A\u8986\u76D6\u542F\u52A8\u53C2\u6570\u3002"
+        )
+      );
+    } else if (profile.degradedReason === "agent_flag_unsupported") {
+      panel.append(
+        createNode(
+          doc,
+          "div",
+          "agy-console-profile-banner is-warn",
+          "\u5F53\u524D\u8282\u70B9\u7684 agy CLI \u4E0D\u652F\u6301 --agent \u53C2\u6570\uFF0C\u5DF2\u81EA\u52A8\u56DE\u843D\u4E3A\u7B2C\u4E00\u6863\uFF08\u5B98\u65B9\u9ED8\u8BA4\u5B8C\u6574 Agent\uFF09\u3002"
+        )
+      );
+    } else if (profile.degradedReason === "direct_manager") {
+      panel.append(
+        createNode(
+          doc,
+          "div",
+          "agy-console-profile-banner is-muted",
+          "\u5F53\u524D\u76F4\u8FDE\u517C\u5BB9\u6A21\u5F0F\u56FA\u5B9A\u8FD0\u884C\u7B2C\u4E00\u6863\uFF08\u5B98\u65B9\u9ED8\u8BA4\u5B8C\u6574 Agent\uFF09\uFF0C\u4E0D\u53EF\u5728\u6B64\u5207\u6362\u3002"
+        )
+      );
+    }
+    const writable = profile.writable && !nodePromptProfileSaving;
+    const tierList = createNode(doc, "div", "agy-console-profile-tiers");
+    const officialBtn = createNode(
+      doc,
+      "button",
+      "agy-console-profile-tier" + (profile.tier === "official_default" ? " is-selected" : "")
+    );
+    officialBtn.type = "button";
+    officialBtn.dataset.profileTier = "official_default";
+    officialBtn.disabled = !writable || profile.tier === "official_default";
+    const officialTech = createNode(doc, "div", "agy-console-profile-col-tech");
+    const officialHead = createNode(doc, "div", "agy-console-profile-tier-head");
+    officialHead.append(
+      createNode(doc, "span", "agy-console-profile-radio" + (profile.tier === "official_default" ? " is-on" : "")),
+      createNode(doc, "span", "agy-console-profile-tier-title", "\u7B2C\u4E00\u6863\uFF1A\u5B98\u65B9\u9ED8\u8BA4\u5B8C\u6574 Agent"),
+      createNode(doc, "span", "agy-console-profile-badge is-safe", profile.tier === "official_default" ? "\u5F53\u524D\u751F\u6548 \xB7 \u9ED8\u8BA4\u8BBE\u7F6E" : "\u9ED8\u8BA4\u8BBE\u7F6E"),
+      createNode(doc, "span", "agy-console-profile-token-pill", "\u7EA6 11,410 tokens")
+    );
+    officialTech.append(
+      officialHead,
+      renderProfileSpecRows([
+        { label: "\u542F\u52A8\u65B9\u5F0F", value: "\u4E0D\u4F20 --agent\uFF08\u5B98\u65B9\u539F\u751F\u5165\u53E3\uFF09", mono: true },
+        { label: "\u7CFB\u7EDF\u63D0\u793A\u8BCD", value: "\u5B8C\u6574\u4FDD\u7559\u5B98\u65B9 systemInstruction", tone: "safe" },
+        { label: "\u5DE5\u5177\u58F0\u660E", value: "\u4FDD\u7559\u5B98\u65B9\u5B8C\u6574\u5DE5\u5177\u96C6 \xB7 \u672C\u5730 PreToolUse \u6309\u767D\u540D\u5355\u62E6\u622A" }
+      ])
+    );
+    const officialExplain = createNode(doc, "div", "agy-console-profile-col-explain");
+    officialExplain.append(
+      createNode(
+        doc,
+        "p",
+        "agy-console-profile-explain-text",
+        "\u539F\u6837\u4FDD\u7559\u5B98\u65B9\u5B8C\u6574\u7CFB\u7EDF\u63D0\u793A\u8BCD\u4E0E\u5DE5\u5177\u6E05\u5355\uFF0C\u6700\u8D34\u8FD1\u5B98\u65B9\u5BA2\u6237\u7AEF\u5F62\u6001\u3001\u6700\u7A33\uFF1B\u867D\u7136\u9996\u8F6E\u8F93\u5165\u8F83\u9AD8\uFF0C\u4F46\u540E\u7EED\u591A\u8F6E\u4F1A\u81EA\u52A8\u8D70\u524D\u7F00\u7F13\u5B58\u3002"
+      )
+    );
+    officialBtn.append(officialTech, officialExplain);
+    attach(officialBtn, "click", () => {
+      if (!writable || profile.tier === "official_default") return;
+      void submitNodePromptProfileUpdate(activeNodeId, profile.revision, {
+        tier: "official_default"
+      });
+    });
+    const narrativeBtn = createNode(
+      doc,
+      "button",
+      "agy-console-profile-tier" + (profile.tier === "narrative" ? " is-selected-warn" : "")
+    );
+    narrativeBtn.type = "button";
+    narrativeBtn.dataset.profileTier = "narrative";
+    narrativeBtn.disabled = !writable || profile.tier === "narrative";
+    const narrativeTech = createNode(doc, "div", "agy-console-profile-col-tech");
+    const narrativeHead = createNode(doc, "div", "agy-console-profile-tier-head");
+    narrativeHead.append(
+      createNode(doc, "span", "agy-console-profile-radio" + (profile.tier === "narrative" ? " is-on is-warn" : "")),
+      createNode(doc, "span", "agy-console-profile-tier-title", "\u7B2C\u4E8C\u6863\uFF1A\u7CBE\u7B80\u5DE5\u5177 Agent"),
+      createNode(doc, "span", "agy-console-profile-badge is-warn", profile.tier === "narrative" ? "\u5F53\u524D\u751F\u6548 \xB7 \u7CBE\u7B80\u8BBE\u7F6E" : "\u7CBE\u7B80\u8BBE\u7F6E"),
+      createNode(doc, "span", "agy-console-profile-token-pill", "\u7EA6 2,010 tokens")
+    );
+    narrativeTech.append(
+      narrativeHead,
+      renderProfileSpecRows([
+        { label: "\u542F\u52A8\u65B9\u5F0F", value: "--agent agy-tavern-narrative", mono: true },
+        { label: "\u7CFB\u7EDF\u63D0\u793A\u8BCD", value: "\u4FDD\u7559\u5B98\u65B9\u9ED8\u8BA4\u7EC4\u4EF6\u4E0E systemInstruction", tone: "warn" },
+        { label: "\u5DE5\u5177\u58F0\u660E", value: "\u672A\u5F00\u5DE5\u5177\u63D0\u793A\u8BCD\u65F6\u6E05\u7A7A\uFF1B\u5F00\u542F\u6309\u9700\u8BFB\u53D6\u65F6\u4EC5\u4FDD\u7559 read_file" }
+      ])
+    );
+    const narrativeExplain = createNode(doc, "div", "agy-console-profile-col-explain");
+    narrativeExplain.append(
+      createNode(
+        doc,
+        "p",
+        "agy-console-profile-explain-text",
+        "\u4FDD\u7559\u5B98\u65B9\u7CFB\u7EDF\u63D0\u793A\u8BCD\uFF0C\u4EC5\u53BB\u6389\u9152\u9986\u7528\u4E0D\u4E0A\u7684\u591A\u4F59\u5DE5\u5177\u8BF4\u660E\u4EE5\u7701\u9996\u8F6E\u5F00\u9500\uFF1B\u504F\u79BB\u5B98\u65B9\u9ED8\u8BA4\u5B58\u5728\u4E0D\u786E\u5B9A\u98CE\u63A7\u98CE\u9669\uFF0C\u5207\u6362\u524D\u9700\u786E\u8BA4\u3002"
+      )
+    );
+    narrativeBtn.append(narrativeTech, narrativeExplain);
+    attach(narrativeBtn, "click", () => {
+      if (!writable || profile.tier === "narrative") return;
+      nodePromptProfileDialog = {
+        tone: "warn",
+        title: "\u786E\u8BA4\u5C06\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u5207\u6362\u5230\u7B2C\u4E8C\u6863\uFF08\u7CBE\u7B80\u5DE5\u5177 Agent\uFF09\uFF1F",
+        alert: "\u7B2C\u4E8C\u6863\u901A\u8FC7 --agent agy-tavern-narrative \u79FB\u9664\u9152\u9986\u7528\u4E0D\u5230\u7684\u5B98\u65B9\u7F16\u7A0B\u5DE5\u5177\u58F0\u660E\uFF08\u53C2\u8003\u5B9E\u6D4B\u7EA6 2,010 tokens\uFF0C\u4FDD\u7559\u5B98\u65B9\u9ED8\u8BA4\u7CFB\u7EDF\u63D0\u793A\u8BCD\uFF09\uFF0C\u8BF7\u6C42\u5F62\u6001\u4E0E\u5B98\u65B9\u9ED8\u8BA4\u5B58\u5728\u5DEE\u5F02\u3002",
+        bullets: [
+          {
+            head: "\u98CE\u63A7\u63D0\u9192",
+            body: "\u793E\u533A\u5DF2\u6709\u7528\u6237\u53CD\u9988\u8D26\u53F7\u5C01\u7981\u60C5\u51B5\uFF1B\u82E5\u8FFD\u6C42\u7A33\u59A5\u5EFA\u8BAE\u7EE7\u7EED\u4F7F\u7528\u7B2C\u4E00\u6863\uFF08\u5B98\u65B9\u9ED8\u8BA4\u5B8C\u6574 Agent\uFF09\u3002"
+          },
+          {
+            head: "\u751F\u6548\u8303\u56F4",
+            body: "\u672C\u4FEE\u6539\u4F5C\u7528\u4E8E\u5F53\u524D\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\uFF0C\u8FDE\u63A5\u8BE5\u8282\u70B9\u7684\u5168\u90E8 ST \u4E0E TT \u5BA2\u6237\u7AEF\u5C06\u540C\u6B65\u751F\u6548\uFF0C\u5176\u4ED6\u8282\u70B9\u4E0D\u53D7\u5F71\u54CD\u3002"
+          },
+          {
+            head: "\u5DE5\u5177\u4E0E\u4F1A\u8BDD\u517C\u5BB9",
+            body: profile.tier === "exclude_default" ? "\u542F\u7528\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\u65F6\u4F1A\u81EA\u52A8\u5F00\u653E\u767D\u540D\u5355 read_file\uFF1B\u7531\u7B2C\u4E09\u6863\u5207\u56DE\u7B2C\u4E8C\u6863\u65E0\u9700\u91CD\u542F ACP \u8FDB\u7A0B\uFF0C\u4E0B\u4E00\u8F6E\u5C06\u81EA\u52A8\u65B0\u5EFA\u4F1A\u8BDD\u3002" : "\u542F\u7528\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\u65F6\u4F1A\u81EA\u52A8\u5F00\u653E\u767D\u540D\u5355 read_file\uFF1B\u5207\u6863\u4F1A\u91CD\u542F\u8282\u70B9\u5355 ACP \u8FDB\u7A0B\uFF0C\u5E76\u5728\u4E0B\u4E00\u8F6E\u81EA\u52A8\u65B0\u5EFA\u4F1A\u8BDD\u3002"
+          }
+        ],
+        checks: [
+          "\u6211\u5DF2\u4E86\u89E3\u7B2C\u4E8C\u6863\u504F\u79BB\u5B98\u65B9\u9ED8\u8BA4\u5DE5\u5177\u58F0\u660E\uFF0C\u5E76\u4F1A\u540C\u6B65\u5F71\u54CD\u8FDE\u63A5\u5230\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u7684\u5168\u90E8\u5BA2\u6237\u7AEF\u3002"
+        ],
+        checked: [false],
+        confirmText: "\u786E\u8BA4\u5207\u6362\u5230\u7B2C\u4E8C\u6863",
+        nodeId: activeNodeId,
+        expectedRevision: profile.revision,
+        patch: { tier: "narrative" }
+      };
+      render();
+    });
+    tierList.append(officialBtn, narrativeBtn);
+    panel.append(tierList);
+    const riskBox = createNode(
+      doc,
+      "div",
+      "agy-console-profile-risk" + (profile.riskUnlocked ? " is-unlocked" : "")
+    );
+    riskBox.dataset.profileRiskUnlocked = profile.riskUnlocked ? "true" : "false";
+    if (!profile.riskUnlocked) {
+      const lockGrid = createNode(doc, "div", "agy-console-profile-risk-grid");
+      const lockTech = createNode(doc, "div", "agy-console-profile-col-tech");
+      const lockHead = createNode(doc, "div", "agy-console-profile-tier-head");
+      lockHead.append(
+        createNode(doc, "span", "agy-console-profile-risk-title", "\u9AD8\u98CE\u9669\u7CBE\u7B80\u6863\uFF08\u9ED8\u8BA4\u9501\u5B9A\uFF09"),
+        createNode(doc, "span", "agy-console-profile-badge is-danger", "\u9700\u53CC\u52FE\u9009\u89E3\u9501")
+      );
+      lockTech.append(
+        lockHead,
+        renderProfileSpecRows([
+          { label: "\u5305\u542B\u914D\u7F6E", value: "excludeDefaultComponents: true\uFF08\u5265\u79BB\u5B98\u65B9\u9ED8\u8BA4\u7CFB\u7EDF\u7EC4\u4EF6\uFF09", mono: true, tone: "danger" },
+          { label: "\u98CE\u9669\u73B0\u72B6", value: "\u793E\u533A\u5DF2\u6709\u5265\u79BB\u63D0\u793A\u8BCD\u8FC7\u5E72\u51C0\u540E\u77ED\u65F6\u95F4\u89E6\u53D1\u5C01\u53F7\u7684\u53CD\u9988" }
+        ])
+      );
+      const lockExplain = createNode(doc, "div", "agy-console-profile-col-explain");
+      lockExplain.append(
+        createNode(
+          doc,
+          "p",
+          "agy-console-profile-explain-text",
+          "\u4EC5\u9762\u5411\u6E05\u695A\u98CE\u63A7\u540E\u679C\u5E76\u81EA\u613F\u627F\u62C5\u98CE\u9669\u7684\u7528\u6237\u3002\u89E3\u9501\u540E\u9ED8\u8BA4\u4ECD\u5173\u95ED\u7B2C\u4E09\u6863\uFF0C\u5F00\u542F\u9700\u518D\u6B21\u53CC\u52FE\u9009\u786E\u8BA4\u3002"
+        )
+      );
+      const unlockBtn = createNode(
+        doc,
+        "button",
+        "agy-console-btn agy-console-btn-sm is-danger agy-console-profile-action-btn",
+        "\u67E5\u770B\u98CE\u9669\u5E76\u89E3\u9501\u9AD8\u98CE\u9669\u6863"
+      );
+      unlockBtn.type = "button";
+      unlockBtn.dataset.profileAction = "unlock-risk";
+      unlockBtn.disabled = !writable;
+      attach(unlockBtn, "click", () => {
+        if (!writable) return;
+        nodePromptProfileDialog = {
+          tone: "danger",
+          title: "\u9AD8\u98CE\u9669\u8B66\u544A\uFF1A\u89E3\u9501\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u7684\u9AD8\u98CE\u9669\u7CBE\u7B80\u6863",
+          alert: "\u98CE\u9669\u63D0\u793A\uFF1A\u793E\u533A\u5DF2\u6709\u7528\u6237\u53CD\u9988\u5C06 Antigravity ACP \u63D0\u793A\u8BCD\u5265\u79BB\u8FC7\u5E72\u51C0\u540E\uFF08\u4F8B\u5982\u53BB\u9664 systemInstruction \u6216\u6781\u7B80\u538B\u5230\u6570\u5341 Token\uFF09\u77ED\u65F6\u95F4\u5185\u89E6\u53D1\u8D26\u53F7\u5C01\u7981\u3002\u63D2\u4EF6\u9ED8\u8BA4\u4F7F\u7528\u7B2C\u4E00\u6863\uFF08\u5168\u90E8\u9ED8\u8BA4\u63D0\u793A\u8BCD\uFF09\uFF0C\u5F00\u542F\u8FDB\u9636\u7CBE\u7B80\u5B58\u5728\u9AD8\u8D26\u53F7\u98CE\u63A7\u98CE\u9669\u3002",
+          bullets: [
+            {
+              head: "\u5DF2\u77E5\u89C2\u5BDF\u53CD\u9988",
+              body: "\u793E\u533A\u5DF2\u6709\u7528\u6237\u53CD\u9988\uFF0C\u5728\u5927\u5E45\u7CBE\u7B80\u63D0\u793A\u8BCD\u540E\u77ED\u65F6\u95F4\u5185\u51FA\u73B0\u8D26\u53F7\u5C01\u7981\u3002\u5177\u4F53\u539F\u56E0\u5C1A\u65E0\u6CD5\u786E\u8BA4\uFF0C\u4F7F\u7528\u7CBE\u7B80\u6863\u4F4D\u53EF\u80FD\u5B58\u5728\u989D\u5916\u98CE\u63A7\u98CE\u9669\u3002"
+            },
+            {
+              head: "\u751F\u6548\u4E0E\u8986\u76D6\u8303\u56F4",
+              body: "\u672C\u8BBE\u7F6E\u4FDD\u5B58\u5728\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u4FA7\uFF0C\u8FDE\u63A5\u8BE5\u8282\u70B9\u7684\u5168\u90E8 ST \u4E0E TT \u5BA2\u6237\u7AEF\u4F1A\u540C\u6B65\u5C55\u793A\u5E76\u53D7\u540C\u4E00\u6863\u4F4D\u5F71\u54CD\uFF1B\u5176\u4ED6\u8282\u70B9\u4FDD\u6301\u72EC\u7ACB\u3002"
+            },
+            {
+              head: "\u8FDE\u7EED\u786E\u8BA4\u673A\u5236",
+              body: "\u89E3\u9501\u4EC5\u663E\u793A\u9AD8\u98CE\u9669\u5F00\u5173\uFF0C\u4E0D\u4F1A\u7ACB\u5373\u542F\u7528\u7B2C\u4E09\u6863\uFF1B\u5F00\u542F\u7B2C\u4E09\u6863\u65F6\u4ECD\u987B\u518D\u6B21\u9605\u8BFB\u5E76\u52FE\u9009\u4E8C\u6B21\u786E\u8BA4\u3002"
+            },
+            {
+              head: "\u8BB0\u5FC6\u4E0E\u91CD\u9501\u89C4\u5219",
+              body: "\u89E3\u9501\u72B6\u6001\u5C06\u5728\u8282\u70B9\u6301\u4E45\u8BB0\u4F4F\uFF0C\u76F4\u5230\u60A8\u4E3B\u52A8\u70B9\u51FB\u300C\u6062\u590D\u9ED8\u8BA4\u5E76\u91CD\u65B0\u9501\u5B9A\u300D\u3002"
+            }
+          ],
+          checks: [
+            "\u6211\u5DF2\u77E5\u6653\u793E\u533A\u5DF2\u6709\u5927\u5E45\u7CBE\u7B80\u63D0\u793A\u8BCD\u540E\u51FA\u73B0\u8D26\u53F7\u5C01\u7981\u7684\u53CD\u9988\uFF0C\u5E76\u6E05\u695A\u8BE5\u8BBE\u7F6E\u4F5C\u7528\u4E8E\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u53CA\u5176\u5168\u90E8\u5BA2\u6237\u7AEF\u3002",
+            "\u6211\u660E\u786E\u7406\u89E3\u5E76\u81EA\u613F\u627F\u62C5\u8D26\u53F7\u9650\u6D41\u3001403 \u6216\u5C01\u7981\u7B49\u4E00\u5207\u98CE\u63A7\u540E\u679C\uFF0C\u786E\u8BA4\u89E3\u9501\u9AD8\u98CE\u9669\u6863\u3002"
+          ],
+          checked: [false, false],
+          confirmText: "\u6211\u5DF2\u660E\u786E\u5168\u90E8\u98CE\u9669\uFF0C\u786E\u8BA4\u89E3\u9501",
+          nodeId: activeNodeId,
+          expectedRevision: profile.revision,
+          patch: { riskUnlocked: true }
+        };
+        render();
+      });
+      lockExplain.append(unlockBtn);
+      lockGrid.append(lockTech, lockExplain);
+      riskBox.append(lockGrid);
+    } else {
+      const unlockedHead = createNode(doc, "div", "agy-console-profile-risk-row");
+      const unlockedInfo = createNode(doc, "div", "agy-console-profile-risk-info");
+      unlockedInfo.append(
+        createNode(doc, "div", "agy-console-profile-risk-title", "\u9AD8\u98CE\u9669\u7CBE\u7B80\u6863\uFF08\u5DF2\u89E3\u9501\uFF0C\u6062\u590D\u9ED8\u8BA4\u524D\u4FDD\u6301\u5C55\u5F00\uFF09"),
+        createNode(
+          doc,
+          "div",
+          "agy-console-profile-risk-sub",
+          "\u60A8\u5DF2\u786E\u8BA4\u627F\u62C5\u8D26\u53F7\u98CE\u63A7\u540E\u679C\u3002\u5F00\u542F\u7B2C\u4E09\u6863\u4ECD\u9700\u518D\u6B21\u52FE\u9009\u4E8C\u6B21\u786E\u8BA4\uFF1B\u79BB\u5F00\u7B2C\u4E09\u6863\u540E\u4E0B\u6B21\u5F00\u542F\u9700\u91CD\u65B0\u786E\u8BA4\u3002"
+        )
+      );
+      unlockedHead.append(unlockedInfo);
+      riskBox.append(unlockedHead);
+      const excludeRow = createNode(
+        doc,
+        "div",
+        "agy-console-profile-risk-item agy-console-profile-risk-grid" + (profile.tier === "exclude_default" ? " is-on" : "")
+      );
+      const excludeTech = createNode(doc, "div", "agy-console-profile-col-tech");
+      const excludeHead = createNode(doc, "div", "agy-console-profile-tier-head");
+      excludeHead.append(
+        createNode(doc, "span", "agy-console-profile-radio" + (profile.tier === "exclude_default" ? " is-on is-danger" : "")),
+        createNode(doc, "span", "agy-console-profile-risk-item-title", "\u7B2C\u4E09\u6863\uFF1A\u6392\u9664\u9ED8\u8BA4\u7CFB\u7EDF\u7EC4\u4EF6"),
+        createNode(doc, "span", "agy-console-profile-badge is-danger", profile.tier === "exclude_default" ? "\u5F53\u524D\u751F\u6548 \xB7 \u6781\u7B80\u8BBE\u7F6E" : "\u6781\u7B80\u8BBE\u7F6E"),
+        createNode(doc, "span", "agy-console-profile-token-pill", "\u7EA6 386 tokens")
+      );
+      excludeTech.append(
+        excludeHead,
+        renderProfileSpecRows([
+          { label: "\u542F\u52A8\u65B9\u5F0F", value: "--agent agy-tavern-narrative + excludeDefaultComponents: true", mono: true, tone: "danger" },
+          { label: "\u7CFB\u7EDF\u63D0\u793A\u8BCD", value: "\u79FB\u9664\u5B98\u65B9\u9ED8\u8BA4\u7CFB\u7EDF\u7EC4\u4EF6\u4E0E Agent \u6B63\u6587\uFF08\u65E0 systemInstruction\uFF09" },
+          { label: "\u5DE5\u5177\u58F0\u660E", value: "\u672A\u5F00\u5DE5\u5177\u63D0\u793A\u8BCD\u65F6\u6E05\u7A7A\uFF1B\u5F00\u542F\u6309\u9700\u8BFB\u53D6\u65F6\u8865\u56DE read_file\uFF08\u53EF\u80FD\u5F71\u54CD\u539F\u751F Skill \u81EA\u52A8\u53D1\u73B0\uFF09" }
+        ])
+      );
+      const excludeExplain = createNode(doc, "div", "agy-console-profile-col-explain");
+      excludeExplain.append(
+        createNode(
+          doc,
+          "p",
+          "agy-console-profile-explain-text",
+          "\u8FDE\u5B98\u65B9\u9ED8\u8BA4\u7CFB\u7EDF\u63D0\u793A\u8BCD\u4E5F\u4E00\u5E76\u79FB\u9664\uFF0C\u5927\u5E45\u538B\u4F4E\u8D77\u6B65\u4E0A\u4E0B\u6587\uFF1B\u793E\u533A\u5DF2\u6709\u8FC7\u5EA6\u7CBE\u7B80\u5BFC\u81F4\u77ED\u65F6\u95F4\u5C01\u53F7\u7684\u53CD\u9988\uFF0C\u52A1\u5FC5\u8C28\u614E\u3002\u5173\u95ED\u540E\u4F1A\u76F4\u63A5\u56DE\u9000\u5230\u7B2C\u4E00\u6863\u3002"
+        )
+      );
+      const excludeToggle = createNode(
+        doc,
+        "button",
+        "agy-console-btn agy-console-btn-sm agy-console-profile-action-btn " + (profile.tier === "exclude_default" ? "is-danger" : ""),
+        profile.tier === "exclude_default" ? "\u5173\u95ED\u5E76\u56DE\u7B2C\u4E00\u6863" : "\u5F00\u542F\u7B2C\u4E09\u6863"
+      );
+      excludeToggle.type = "button";
+      excludeToggle.dataset.profileAction = "toggle-exclude-default";
+      excludeToggle.disabled = !writable;
+      attach(excludeToggle, "click", () => {
+        if (!writable) return;
+        if (profile.tier === "exclude_default") {
+          void submitNodePromptProfileUpdate(activeNodeId, profile.revision, {
+            tier: "official_default",
+            excludeDefaultConfirmed: false
+          });
+          return;
+        }
+        nodePromptProfileDialog = {
+          tone: "danger",
+          title: "\u6781\u9AD8\u98CE\u9669\u4E8C\u6B21\u786E\u8BA4\uFF1A\u5F00\u542F\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u7B2C\u4E09\u6863\uFF08excludeDefaultComponents\uFF09\uFF1F",
+          alert: "\u8B66\u544A\uFF1A\u5F00\u542F\u540E\u5C06\u79FB\u9664 Antigravity \u5B98\u65B9\u9ED8\u8BA4 systemInstruction \u5E76\u6E05\u7A7A Agent \u6B63\u6587\uFF08\u53C2\u8003\u5B9E\u6D4B\u7EA6 386 tokens\uFF0Cagy 1.6.4 / gemini-helium-low \u7A7A\u5DE5\u4F5C\u533A\uFF09\u3002\u8BF7\u6C42\u7279\u5F81\u5C06\u663E\u8457\u504F\u79BB\u5B98\u65B9\u5BA2\u6237\u7AEF\u3002",
+          bullets: [
+            {
+              head: "\u9AD8\u98CE\u63A7\u98CE\u9669",
+              body: "\u793E\u533A\u5DF2\u6709\u5265\u79BB\u63D0\u793A\u8BCD\u8FC7\u5E72\u51C0\u540E\u77ED\u65F6\u95F4\u89E6\u53D1\u8D26\u53F7\u5C01\u7981\u7684\u53CD\u9988\uFF0C\u8BF7\u5145\u5206\u8BC4\u4F30\u540E\u679C\u540E\u518D\u5F00\u542F\u3002"
+            },
+            {
+              head: "\u8282\u70B9\u7EA7\u751F\u6548\u8303\u56F4",
+              body: "\u5F00\u542F\u540E\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u53CA\u8FDE\u63A5\u8BE5\u8282\u70B9\u7684\u5168\u90E8 ST / TT \u5BA2\u6237\u7AEF\u5C06\u540C\u6B65\u751F\u6548\uFF0C\u5E76\u5728\u4E0B\u4E00\u8F6E\u81EA\u52A8\u91CD\u5EFA\u4F1A\u8BDD\u3002"
+            },
+            {
+              head: "\u5DE5\u5177\u63D0\u793A\u8BCD\u517C\u5BB9\u8BF4\u660E",
+              body: "\u672A\u5F00\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\u65F6\u7701\u7565\u5185\u7F6E 3 \u884C\u62A4\u680F\uFF1B\u82E5\u5F00\u542F\u6309\u9700\u5DE5\u5177\u63D0\u793A\u8BCD\uFF0C\u4ECD\u4F1A\u81EA\u52A8\u8865\u56DE read_file \u4E0E\u5F15\u5BFC\u62A4\u680F\uFF0C\u4F46\u53EF\u80FD\u5F71\u54CD\u539F\u751F Skill \u81EA\u52A8\u53D1\u73B0\u3002"
+            }
+          ],
+          checks: [
+            "\u6211\u5DF2\u6E05\u695A\u6B64\u9879\u4F1A\u79FB\u9664\u5B98\u65B9 systemInstruction\uFF08\u53C2\u8003\u5B9E\u6D4B\u7EA6 386 tokens\uFF09\uFF0C\u5E76\u77E5\u6653\u793E\u533A\u5DF2\u6709\u5C01\u53F7\u53CD\u9988\u3002",
+            "\u6211\u786E\u8BA4\u81EA\u884C\u627F\u62C5\u8D26\u53F7\u98CE\u63A7\u4E0E\u5C01\u7981\u540E\u679C\uFF0C\u6267\u610F\u5728\u8282\u70B9\u300C" + nodeLabel2 + "\u300D\u5F00\u542F\u7B2C\u4E09\u6863\u3002"
+          ],
+          checked: [false, false],
+          confirmText: "\u540E\u679C\u81EA\u8D1F\uFF0C\u786E\u8BA4\u5F00\u542F\u7B2C\u4E09\u6863",
+          nodeId: activeNodeId,
+          expectedRevision: profile.revision,
+          patch: {
+            tier: "exclude_default",
+            riskUnlocked: true,
+            excludeDefaultConfirmed: true
+          }
+        };
+        render();
+      });
+      excludeExplain.append(excludeToggle);
+      excludeRow.append(excludeTech, excludeExplain);
+      riskBox.append(excludeRow);
+      const redlineRow = createNode(
+        doc,
+        "div",
+        "agy-console-profile-risk-item agy-console-profile-risk-grid is-prohibited"
+      );
+      const redlineTech = createNode(doc, "div", "agy-console-profile-col-tech");
+      const redlineHead = createNode(doc, "div", "agy-console-profile-tier-head");
+      redlineHead.append(
+        createNode(doc, "span", "agy-console-profile-risk-item-title", "\u5B89\u5168\u7EA2\u7EBF\uFF08\u4E0D\u63D0\u4F9B\u5F00\u5173\uFF09\uFF1A\u5265\u79BB <USER_REQUEST> / manage_task"),
+        createNode(doc, "span", "agy-console-profile-badge is-muted", "\u6C38\u4E45\u5C4F\u853D"),
+        createNode(doc, "span", "agy-console-profile-token-pill", "\u7EA6 48\u2013273 tokens")
+      );
+      redlineTech.append(
+        redlineHead,
+        renderProfileSpecRows([
+          { label: "\u542F\u52A8\u65B9\u5F0F", value: "\u8D85\u51FA\u5B98\u65B9 ACP \u914D\u7F6E\u8303\u56F4\uFF08\u9700\u62E6\u622A\u6539\u5199\u4E0A\u6E38\u8BF7\u6C42\u5305\uFF09", tone: "muted" },
+          { label: "\u7CFB\u7EDF\u63D0\u793A\u8BCD", value: "\u65E0 systemInstruction\uFF0C\u5E76\u5F3A\u884C\u5265\u79BB <USER_REQUEST> \u5305\u88C5" },
+          { label: "\u5DE5\u5177\u58F0\u660E", value: "\u5F3A\u884C\u79FB\u9664\u5E95\u5EA7 manage_task \u7B49\u5168\u90E8\u5B98\u65B9\u5DE5\u5177\uFF08\u5BF9\u5E94\u53C2\u8003\u8868\u7B2C 4\u20136 \u6863\uFF09" }
+        ])
+      );
+      const redlineExplain = createNode(doc, "div", "agy-console-profile-col-explain");
+      redlineExplain.append(
+        createNode(
+          doc,
+          "p",
+          "agy-console-profile-explain-text",
+          "\u793E\u533A\u5DF2\u6709\u5C06\u63D0\u793A\u8BCD\u786C\u5265\u81F3 48 tokens \u540E\u8FC5\u901F\u89E6\u53D1\u5C01\u53F7\u7684\u53CD\u9988\u3002\u672C\u63D2\u4EF6\u4EC5\u4F7F\u7528\u5B98\u65B9 ACP \u80FD\u529B\uFF0C\u8FD9\u6761\u7EA2\u7EBF\u6C38\u4E45\u4E0D\u63D0\u4F9B\u5F00\u5173\u3002"
+        )
+      );
+      redlineRow.append(redlineTech, redlineExplain);
+      riskBox.append(redlineRow);
+    }
+    panel.append(riskBox);
+    panel.append(
+      createNode(
+        doc,
+        "div",
+        "agy-console-profile-footnote",
+        "\u53C2\u8003 Token \u57FA\u51C6\uFF1Aagy 1.6.4 / gemini-helium-low \u9694\u79BB\u7A7A\u5DE5\u4F5C\u533A\u5B9E\u6D4B\uFF08\u5B9E\u9645\u6570\u503C\u968F\u5B98\u65B9\u7248\u672C\u4E0E\u6A21\u578B\u7565\u6709\u6D6E\u52A8\uFF09\u3002"
+      )
+    );
+    return panel;
+  };
+  const setPromptsSubTab = (nextSubTab) => {
+    if (disposed || nextSubTab === promptsSubTab) return;
+    closePromptInfo();
+    if (promptsSubTab === "editor" && nextSubTab === "builtin") {
+      if (!requestPromptLeave(() => {
+        promptRawTakeover = false;
+        resetPromptRawDrafts();
+        promptsSubTab = "builtin";
+        void loadNodePromptProfile(true);
+        render({ resetScroll: true });
+      })) {
+        return;
+      }
+    }
+    promptsSubTab = nextSubTab;
+    if (nextSubTab === "builtin") {
+      void loadNodePromptProfile(true);
+    }
+    render({ resetScroll: true });
+  };
+  const renderPromptsSubNav = () => {
+    const hasBuiltin = Boolean(
+      client && typeof client.getNodePromptProfile === "function" || nodePromptProfile
+    );
+    if (!hasBuiltin) return null;
+    const nav = createNode(doc, "div", "agy-adv-nav agy-prompts-subnav");
+    const pills = createNode(doc, "div", "agy-console-segmented agy-adv-nav-pills");
+    for (const [subTab, label] of [
+      ["editor", "\u63D0\u793A\u8BCD\u7F16\u8F91\u5668"],
+      ["builtin", "\u7CFB\u7EDF\u63D0\u793A\u8BCD\u7CBE\u7B80"]
+    ]) {
+      const active2 = subTab === promptsSubTab;
+      const button = createButton(
+        doc,
+        "agy-console-segment" + (active2 ? " is-active" : ""),
+        label
+      );
+      button.dataset.agyAction = CONSOLE_PROMPTS_ACTIONS.subTab;
+      button.dataset.promptsSubtab = subTab;
+      button.setAttribute("aria-pressed", String(active2));
+      if (subTab === "builtin" && nodePromptProfile) {
+        const dotTone = !nodePromptProfile.supported ? "is-warn" : nodePromptProfile.effectiveTier === "exclude_default" ? "is-danger" : nodePromptProfile.effectiveTier === "narrative" ? "is-warn" : "";
+        if (dotTone) {
+          button.append(
+            createNode(doc, "span", "agy-prompts-subtab-dot " + dotTone)
+          );
+        }
+      }
+      button.addEventListener("click", () => {
+        setPromptsSubTab(subTab);
+      });
+      pills.append(button);
+    }
+    nav.append(pills);
+    return nav;
+  };
   const renderPromptsTab = () => {
     promptRawStatusNode = null;
     promptRawSaveNode = null;
@@ -14018,6 +15308,20 @@ function createConsoleModal(options = {}) {
     promptInfoAnchorNodes = {};
     const root = createNode(doc, "div", "agy-console-prompts");
     root.id = CONSOLE_PROMPTS_ROOT_ID;
+    const subNav = renderPromptsSubNav();
+    if (subNav) root.append(subNav);
+    if (promptsSubTab === "builtin") {
+      const profileCard = renderNodePromptProfileCard();
+      if (profileCard) {
+        root.append(profileCard);
+      } else {
+        promptsSubTab = "editor";
+      }
+      if (promptsSubTab === "builtin") {
+        body.append(root);
+        return;
+      }
+    }
     root.append(renderPromptsBar());
     if (promptConfig) {
       const scopeBar = renderPromptScopeBar();
@@ -14062,6 +15366,16 @@ function createConsoleModal(options = {}) {
     syncPromptRawLiveNodes();
   };
   const render = (renderOptions) => {
+    const target = lanTarget();
+    if (lanNode !== target) {
+      lanNode = target;
+      lanAccess = null;
+      lanNotice = null;
+      lanWizardMode = "closed";
+      lanUsernameDraft = "user";
+      lanPasswordDraft = "";
+      if (opened && target) void loadLanAccessStatus();
+    }
     if (disposed) return;
     const prevScrollTop = Number(body.scrollTop) || 0;
     clearButton = null;
@@ -14101,10 +15415,20 @@ function createConsoleModal(options = {}) {
     paintCooldownHints();
     renderPromptOverlay();
   };
+  const renderPreservingEditingFocus = () => {
+    const focus = captureEditingFocus();
+    render();
+    restoreEditingFocus(focus);
+  };
   const captureEditingFocus = () => {
     try {
       const active2 = doc.activeElement ?? null;
       if (!active2) return null;
+      const section = active2.getAttribute?.("data-prompt-raw");
+      if (section && body.querySelector('[data-prompt-raw="' + section + '"]') === active2) {
+        const area = active2;
+        return { section, start: area.selectionStart, end: area.selectionEnd, direction: area.selectionDirection };
+      }
       if (keepAliveTextareaNode && active2 === keepAliveTextareaNode) {
         return "textarea";
       }
@@ -14125,6 +15449,12 @@ function createConsoleModal(options = {}) {
   const restoreEditingFocus = (kind) => {
     if (!kind) return;
     try {
+      if (typeof kind === "object") {
+        const area = body.querySelector('[data-prompt-raw="' + kind.section + '"]');
+        area?.focus();
+        area?.setSelectionRange(kind.start, kind.end, kind.direction);
+        return;
+      }
       const target = kind === "textarea" ? keepAliveTextareaNode : kind === "interval" ? keepAliveIntervalNode : kind === "autoRefreshTurns" ? autoRefreshTurnsInputNode : autoRefreshContextInputNode;
       if (!target) return;
       target.focus?.();
@@ -14179,9 +15509,14 @@ function createConsoleModal(options = {}) {
       }
       return;
     }
-    if (promptUnsavedOpen || promptToolImportDialog || promptToolDialog || promptDialog) {
-      if (promptUnsavedOpen) {
+    if (nodePromptProfileDialog || promptPassthroughConfirm || promptUnsavedOpen || promptToolImportDialog || promptToolDialog || promptDialog) {
+      if (nodePromptProfileDialog) {
+        nodePromptProfileDialog = null;
+      } else if (promptPassthroughConfirm) {
+        promptPassthroughConfirm = null;
+      } else if (promptUnsavedOpen) {
         promptUnsavedOpen = false;
+        nodePromptProfileDialog = null;
         promptUnsavedError = "";
         promptPendingLeave = null;
       } else if (promptToolImportDialog) {
@@ -14252,7 +15587,7 @@ function createConsoleModal(options = {}) {
     if (activeTab === "control") {
       void loadAuthStatus();
       void loadLanAccessStatus();
-      if (!nodesLoaded) void loadNodes();
+      void loadNodes();
     }
     if (activeTab === "logs") void loadLogs();
     if (activeTab === "prompts") ensurePromptLayersLoaded();
@@ -14298,10 +15633,13 @@ function createConsoleModal(options = {}) {
     hideCooldownHints("quota");
     hideCooldownHints("account");
     closePromptInfo();
+    promptPassthroughConfirm = null;
     promptDialog = null;
     promptToolDialog = null;
     promptToolImportDialog = null;
     promptUnsavedOpen = false;
+    nodePromptProfileDialog = null;
+    stopNodePromptProfileForegroundSync();
     promptUnsavedError = "";
     promptPendingLeave = null;
     clearPromptDiscardArm();
@@ -14349,9 +15687,10 @@ function createConsoleModal(options = {}) {
     if (next === "control") {
       void loadAuthStatus();
       void loadLanAccessStatus();
-      if (!nodesLoaded) void loadNodes();
+      void loadNodes();
     }
     if (next === "prompts") ensurePromptLayersLoaded();
+    else stopNodePromptProfileForegroundSync();
     if (next === "logs") void loadLogs();
   };
   const setTab = (tab) => {
@@ -14420,6 +15759,7 @@ function createConsoleModal(options = {}) {
     getActiveTab: () => activeTab,
     getActivePeriod: () => period,
     invalidateUsage,
+    invalidateNodes,
     invalidatePromptLayers,
     getDetailsPeriod: () => detailsPeriod,
     updateState: (patch) => {
@@ -14549,7 +15889,7 @@ function createConsoleModal(options = {}) {
         syncNodeContext(previous);
       }
       if (typeof patch.activeNodeName === "string" && patch.activeNodeName.trim()) {
-        activeNodeName = patch.activeNodeName.trim();
+        activeNodeName = activeNodeId === LOCAL_NODE_ID2 && localNodeState?.config.name || patch.activeNodeName.trim();
       }
       if (patch.activeNodeType === "local" || patch.activeNodeType === "remote") {
         activeNodeType = patch.activeNodeType;
@@ -14578,6 +15918,9 @@ function createConsoleModal(options = {}) {
       }
       if ("recoveryBanner" in patch) {
         syncRecoveryBanner(patch.recoveryBanner);
+      }
+      if ("nodePromptProfile" in patch) {
+        applyIncomingNodePromptProfile(patch.nodePromptProfile, patch.activeNodeId);
       }
       if (opened) {
         const restoreFocus = captureEditingFocus();
@@ -14620,10 +15963,13 @@ function createConsoleModal(options = {}) {
       clearUpgradeArm();
       leaveNodeView();
       nodeDialog = null;
+      promptPassthroughConfirm = null;
       promptDialog = null;
       promptToolDialog = null;
       promptToolImportDialog = null;
       promptUnsavedOpen = false;
+      nodePromptProfileDialog = null;
+      stopNodePromptProfileForegroundSync();
       promptUnsavedError = "";
       promptPendingLeave = null;
       promptRawNotice = null;
@@ -15299,20 +16645,21 @@ function mountAcpStatusBar(doc, hooks = {}) {
     head.append(titleWrap, createNode2(doc, "span", "agy-popover-ratio", summaryText));
     card.append(head);
     const bd = lastContextBreakdown;
+    const hasBreakdown = bd !== null;
     const prefixTokens = bd ? bd.prefixSystemTokens : 0;
     const inlineTokens = bd ? bd.inlineSystemTokens : 0;
     const userTokens = bd ? bd.userTokens : 0;
     const assistantTokens = bd ? bd.assistantTokens : 0;
-    const overheadTokens = bd ? bd.frameworkOverheadTokens : used;
+    const overheadTokens = bd ? bd.frameworkOverheadTokens : 0;
     const remainTokens = size > 0 ? Math.max(0, size - used) : 0;
     const bar = createNode2(doc, "div", "agy-popover-bar");
-    const segDefs = [
+    const segDefs = hasBreakdown ? [
       [prefixTokens, "#f97316"],
       [inlineTokens, "#8b9dc3"],
       [userTokens, "#a855f7"],
       [assistantTokens, "#60a5fa"],
       [overheadTokens, "#64748b"]
-    ];
+    ] : [[used, "#3b82f6"]];
     for (const [tokens, color] of segDefs) {
       if (size <= 0 || tokens <= 0) continue;
       const seg = createNode2(doc, "i", "agy-popover-seg");
@@ -15322,12 +16669,15 @@ function mountAcpStatusBar(doc, hooks = {}) {
     }
     card.append(bar);
     const grid = createNode2(doc, "div", "agy-popover-grid-2");
-    const rows = [
+    const rows = hasBreakdown || size <= 0 ? [
       { label: "\u524D\u7F00\u7CFB\u7EDF", tokens: prefixTokens, color: "#f97316" },
       { label: "\u5185\u8054\u6CE8\u5165", tokens: inlineTokens, color: "#8b9dc3" },
       { label: "\u7528\u6237\u6D88\u606F", tokens: userTokens, color: "#a855f7" },
       { label: "\u6A21\u578B\u56DE\u590D", tokens: assistantTokens, color: "#60a5fa" },
       { label: "ACP \u6846\u67B6", tokens: overheadTokens, color: "#64748b" },
+      { label: "\u5269\u4F59\u53EF\u7528", tokens: remainTokens, color: "#334155", accent: true }
+    ] : [
+      { label: "\u5DF2\u7528\u4E0A\u4E0B\u6587", tokens: used, color: "#3b82f6" },
       { label: "\u5269\u4F59\u53EF\u7528", tokens: remainTokens, color: "#334155", accent: true }
     ];
     for (const item of rows) {
@@ -15346,12 +16696,8 @@ function mountAcpStatusBar(doc, hooks = {}) {
       grid.append(rowEl);
     }
     card.append(grid);
-    const foot = createNode2(
-      doc,
-      "div",
-      "agy-popover-foot",
-      size > 0 ? "\u603B\u5360\u7528\u53D6\u81EA ACP \u5B9E\u6D4B \xB7 \u5404\u6BB5\u6309\u6D88\u606F\u6743\u91CD\u5BF9\u9F50" : "\u53D1\u8D77\u5BF9\u8BDD\u540E\u81EA\u52A8\u5C55\u793A\u4E0A\u4E0B\u6587\u6784\u6210"
-    );
+    const footText = size <= 0 ? "\u53D1\u8D77\u5BF9\u8BDD\u540E\u81EA\u52A8\u5C55\u793A\u4E0A\u4E0B\u6587\u6784\u6210" : hasBreakdown ? "\u603B\u5360\u7528\u53D6\u81EA ACP \u5B9E\u6D4B \xB7 \u5404\u6BB5\u6309\u6D88\u606F\u6743\u91CD\u5BF9\u9F50" : "\u603B\u5360\u7528\u53D6\u81EA ACP \u5B9E\u6D4B \xB7 \u5F53\u524D\u8282\u70B9\u672A\u63D0\u4F9B\u6784\u6210\u660E\u7EC6";
+    const foot = createNode2(doc, "div", "agy-popover-foot", footText);
     card.append(foot);
     const bottom = createNode2(doc, "div", "agy-popover-bottom");
     const spacer2 = createNode2(doc, "span", "agy-popover-totals");
@@ -15387,7 +16733,7 @@ function mountAcpStatusBar(doc, hooks = {}) {
     head.append(titleWrap, createNode2(doc, "span", "agy-popover-scope", scopeLabel));
     card.append(head);
     const total = ov ? ov.totalTokens : 0;
-    const cached = ov ? ov.cachedReadTokens : 0;
+    const cached = ov ? ov.cachedReadTokens + (ov.cachedWriteTokens ?? 0) : 0;
     const uncached = ov ? ov.newInputTokens : 0;
     const output = ov ? ov.outputTokens : 0;
     const hitRate = ov?.cacheHitRate ?? computeAcpCacheHit(lastTurnUsage)?.percent ?? null;
@@ -15406,7 +16752,7 @@ function mountAcpStatusBar(doc, hooks = {}) {
     hero.append(heroNumWrap, hitBadge);
     card.append(hero);
     const bar = createNode2(doc, "div", "agy-popover-bar");
-    const denom = cached + uncached + output;
+    const denom = total;
     if (denom > 0) {
       const segs = [
         [cached, "#4f86f7"],
@@ -15416,7 +16762,7 @@ function mountAcpStatusBar(doc, hooks = {}) {
       for (const [val, color] of segs) {
         if (val <= 0) continue;
         const seg = createNode2(doc, "i", "agy-popover-seg");
-        seg.style.width = Math.max(1, val / denom * 100) + "%";
+        seg.style.width = val / denom * 100 + "%";
         seg.style.background = color;
         bar.append(seg);
       }
@@ -15435,7 +16781,7 @@ function mountAcpStatusBar(doc, hooks = {}) {
       return box;
     };
     cols.append(
-      makeMetric("\u7F13\u5B58\u8BFB\u53D6", cached),
+      makeMetric(ov?.cachedWriteTokens ? "\u7F13\u5B58\u8BFB\u5199" : "\u7F13\u5B58\u8BFB\u53D6", cached),
       makeMetric("\u672A\u7F13\u5B58\u8F93\u5165", uncached),
       makeMetric("\u8F93\u51FA", output)
     );
@@ -18606,6 +19952,21 @@ function statusKind(status, path, serverCode) {
       return status >= 500 ? "server_error" : "invalid_response";
   }
 }
+function parseOptionalContextBreakdown(raw) {
+  if (!object(raw)) return null;
+  const requiredFields = [
+    "prefixSystemTokens",
+    "inlineSystemTokens",
+    "userTokens",
+    "assistantTokens",
+    "frameworkOverheadTokens"
+  ];
+  for (const field of requiredFields) {
+    const val = raw[field];
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) return null;
+  }
+  return normalizeAcpContextBreakdown(raw);
+}
 function isBrowserOffline() {
   try {
     const nav = globalThis.navigator;
@@ -18621,6 +19982,7 @@ var TtNodeClient = class {
   fetchImpl;
   onUnauthorized;
   defaultTimeoutMs;
+  hostRestartUntil = 0;
   constructor(options) {
     const normalized = normalizeNodeEndpoint(options.endpoint);
     if (!normalized) throw new TypeError("Invalid node endpoint");
@@ -18680,6 +20042,7 @@ var TtNodeClient = class {
           const kind = isAcpAuthRequired(errorBody) ? "acp_auth_required" : statusKind(res.status, path, serverCode);
           const retryAfterSec = kind === "rate_limited" ? retryDelay(res.headers.get("Retry-After")) : null;
           if (kind === "unauthorized" && ui && init.auth === "ui") {
+            if (!serverCode && Date.now() < this.hostRestartUntil) throw new ExternalBridgeError("network");
             try {
               this.onUnauthorized?.(this.baseEndpoint);
             } catch {
@@ -18750,13 +20113,21 @@ var TtNodeClient = class {
       throw new ExternalBridgeError("unauthorized", 401, null, "\u8282\u70B9\u914D\u5BF9\u5BC6\u94A5\u4E0D\u5339\u914D\uFF0C\u8BF7\u91CD\u65B0\u590D\u5236\u914D\u5BF9\u4E32");
     }
   }
-  getStatus(chatKey, signal) {
+  async getStatus(chatKey, signal) {
     const query = chatKey ? "?chatKey=" + encodeURIComponent(chatKey) : "";
-    return this.request(
+    const raw = await this.request(
       "/tt/ui/status" + query,
       { method: "GET", auth: "ui", signal },
       (v) => info(v) && str(v.activeChatKey) && bool(v.acpConnected) && (v.acpSessionId === null || str(v.acpSessionId)) && str(v.selectedModel) && bool(v.busy) && bool(v.acpAvailable)
     );
+    const hasBreakdown = Object.prototype.hasOwnProperty.call(raw, "contextBreakdown");
+    const hasRefreshHint = Object.prototype.hasOwnProperty.call(raw, "sessionRefreshHint");
+    if (!hasBreakdown && !hasRefreshHint) return raw;
+    return {
+      ...raw,
+      ...hasBreakdown ? { contextBreakdown: raw.contextBreakdown == null ? null : parseOptionalContextBreakdown(raw.contextBreakdown) } : {},
+      ...hasRefreshHint ? { sessionRefreshHint: raw.sessionRefreshHint == null ? null : normalizeAcpSessionRefreshHint(raw.sessionRefreshHint) } : {}
+    };
   }
   getModels({ refresh, signal } = {}) {
     const query = refresh === void 0 ? "" : "?refresh=" + Number(refresh);
@@ -18863,6 +20234,20 @@ var TtNodeClient = class {
       (v) => bool(v.ok)
     );
   }
+  getPromptProfile(signal) {
+    return this.request(
+      "/tt/ui/prompt-profile",
+      { method: "GET", auth: "ui", signal, requireEngineMode: false },
+      (v) => bool(v.ok) && object(v.promptProfile)
+    );
+  }
+  updatePromptProfile(patch, signal) {
+    return this.request(
+      "/tt/ui/prompt-profile",
+      { method: "POST", auth: "ui", body: patch, signal, requireEngineMode: false },
+      (v) => bool(v.ok)
+    );
+  }
   triggerKeepAliveNow(payload = {}, signal) {
     return this.request(
       "/tt/ui/keepalive-now",
@@ -18878,7 +20263,7 @@ var TtNodeClient = class {
     return this.request(
       "/tt/ui/prompt-layers" + (qs ? "?" + qs : ""),
       { method: "GET", auth: "ui", signal, requireEngineMode: false },
-      (v) => bool(v.ok) && object(v.config)
+      (v) => (v.ok === void 0 || v.ok === true) && object(v.config)
     );
   }
   savePromptLayers(config, options = {}, signal) {
@@ -18964,6 +20349,25 @@ var TtNodeClient = class {
       (v) => bool(v.ok) && str(v.state)
     );
   }
+  async getHostLanAccess(signal) {
+    if (!allowsRemoteWebLogin(this.baseEndpoint)) throw new ExternalBridgeError("insecure_transport_forbidden");
+    const data = await this.request(
+      "/tt/ui/host/lan-access",
+      { method: "GET", auth: "ui", signal, requireEngineMode: false },
+      (v) => bool(v.ok) && bool(v.supported) && bool(v.enabled)
+    );
+    return normalizeLanAccess({ ...data, allowNoPassword: false });
+  }
+  async updateHostLanAccess(payload, signal) {
+    if (!allowsRemoteWebLogin(this.baseEndpoint)) throw new ExternalBridgeError("insecure_transport_forbidden");
+    const data = await this.request(
+      "/tt/ui/host/lan-access",
+      { method: "POST", auth: "ui", body: { ...payload }, signal, requireEngineMode: false, timeoutMs: 15e3 },
+      (v) => bool(v.ok) && bool(v.supported) && bool(v.enabled)
+    );
+    if (data.ok === true && data.restarting === true) this.hostRestartUntil = Date.now() + 45e3;
+    return normalizeLanAccess({ ...data, allowNoPassword: false });
+  }
   refreshQuota(signal) {
     return this.request(
       "/tt/ui/quota/refresh",
@@ -19024,6 +20428,31 @@ var TtNodeClient = class {
       "/tt/ui/restart",
       { method: "POST", auth: "ui", body: {}, signal, requireEngineMode: false },
       (v) => bool(v.ok)
+    );
+  }
+  preparePairingReset(signal) {
+    return this.request(
+      "/tt/ui/pairing/reset/prepare",
+      { method: "POST", auth: "ui", body: {}, signal, requireEngineMode: false },
+      (v) => v.ok === true && str(v.operationId) && !!v.operationId && isValidBridgeSecretToken(v.nextUiToken) && isValidBridgeSecretToken(v.nextDeviceKey)
+    );
+  }
+  commitPairingReset(operationId) {
+    return this.request(
+      "/tt/ui/pairing/reset/commit",
+      { method: "POST", auth: "ui", body: { operationId }, requireEngineMode: false },
+      (v) => v.ok === true
+    );
+  }
+  exportPairing(options = {}, signal) {
+    const body = {
+      ...options.name ? { name: options.name } : {},
+      ...options.endpoint ? { endpoint: options.endpoint } : {}
+    };
+    return this.request(
+      "/tt/ui/pairing/export",
+      { method: "POST", auth: "ui", body, signal, requireEngineMode: false },
+      (v) => v.ok === true && str(v.pairingUri) && v.pairingUri.trim().length > 0
     );
   }
 };
@@ -19941,14 +21370,41 @@ var Operation = class {
     this.check();
     return this.host.ownsConnection(url) && active(secrets) === id;
   }
-  async remove(target, restore) {
+  async removeNodeSecret(tx) {
+    const restored = tx.bridgeSecretId && tx.originalSnapshot && tx.targetV1Url ? deriveRestoreSnapshot(tx.originalSnapshot, tx.targetV1Url) : null;
+    const url = restored?.endpoint.custom_url?.original;
+    const restoreFirst = restored && (restored.api.chat_completion_source?.original !== "custom" || !String(url ?? "").trim());
+    if (restoreFirst) this.host.restoreConnection(restored);
+    const otherPluginIds = new Set(this.baseNodesValue.filter((n) => n.id !== tx.targetNodeId).map((n) => n.bridgeSecretId));
+    if (tx.previousBinding) otherPluginIds.add(tx.previousBinding.bridgeSecretId);
+    await this.remove(
+      tx.bridgeSecretId ?? tx.pendingDeleteSecretId,
+      restored?.activeSecret?.original ?? null,
+      otherPluginIds
+    );
+    this.idle();
+    if (restored && !restoreFirst) this.host.restoreConnection(restored);
+  }
+  async remove(target, restore, otherPluginIds) {
     const list = await this.read();
     this.idle();
     const plan = classifySecretDeletion(list, target, restore);
     if (plan.action === "absent") return;
-    if (plan.action === "pause") throw new UnsafeCleanup(
-      "Deleting the Bridge key would activate an unknown secret. Select a trusted Custom secret and retry."
-    );
+    if (plan.action === "pause") {
+      const route = this.host.readCurrentRoute(null, null);
+      const custom = route.chatCompletionSource === "custom" && !!route.customUrl.trim();
+      if (!otherPluginIds || custom && list.some((s) => s.id !== target && !otherPluginIds.has(s.id))) {
+        throw new UnsafeCleanup(
+          "\u5220\u9664\u6865\u63A5\u5BC6\u94A5\u540E\u53EF\u80FD\u4F1A\u81EA\u52A8\u6FC0\u6D3B\u5176\u4ED6\u672A\u786E\u8BA4\u7684\u81EA\u5B9A\u4E49 API \u5BC6\u94A5\uFF1B\u4E3A\u9632\u8BEF\u53D1\u8BF7\u6C42\uFF0C\u8BF7\u5148\u5728 TauriTavern API \u8BBE\u7F6E\u4E2D\u9009\u62E9\u76EE\u6807\u5BC6\u94A5\uFF0C\u518D\u70B9\u51FB\u300C\u91CD\u8BD5\u300D\u3002"
+        );
+      }
+      const after2 = await this.wait(this.host.deleteCustomSecret(target));
+      const selected = active(after2);
+      if (after2.some((s) => s.id === target) || custom && selected && !otherPluginIds.has(selected)) {
+        throw new Error("Unexpected secret activation");
+      }
+      return;
+    }
     const keep = plan.action === "rotate" ? plan.id : plan.keep;
     if (plan.action === "rotate") {
       const rotated = await this.wait(this.host.rotateCustomSecret(plan.id));
@@ -20200,9 +21656,7 @@ var Operation = class {
       }
       await this.saveTx(current);
       this.idle();
-      await this.remove(tx.bridgeSecretId, snapshot.activeSecret?.original ?? null);
-      this.idle();
-      this.host.restoreConnection(deriveRestoreSnapshot(snapshot, tx.targetV1Url));
+      await this.removeNodeSecret(tx);
       this.host.removeBridgeProfile();
       const nodesAfter = this.baseNodesValue.filter((n) => n.id !== tx.targetNodeId);
       const finalBinding = emptyBinding(tx.txId, this.seq);
@@ -20510,7 +21964,7 @@ var ExternalBinding = class {
   updateNodeCredentials(nodeId, input, options = {}) {
     return this.saveCredentials(input, { nodeId, activate: options.activate === true });
   }
-  saveCredentials({ pairing, pairResult, note, allowInsecurePublicHttp, timeoutMs, signal }, edit) {
+  saveCredentials({ pairing, pairResult, commitReset, note, allowInsecurePublicHttp, timeoutMs, signal }, edit) {
     return this.exclusive(async (op, before) => {
       op.idle();
       if (before.kind === "legacy") {
@@ -20547,6 +22001,10 @@ var ExternalBinding = class {
         throw new TtBindingError("INSTANCE_CONFLICT", "\u5B58\u5728\u591A\u4E2A\u672C\u5730\u8282\u70B9\u5360\u7528\u540C\u4E00\u5B9E\u4F8B ID\uFF0C\u8BF7\u5148\u6E05\u7406\u91CD\u590D\u8282\u70B9\u3002");
       }
       const existing = existingMatches[0] ?? null;
+      if (commitReset) {
+        if (!edit?.activate || !existing || existing.endpoint !== normalized.endpoint) throw new TtBindingError("INVALID_PAIRING");
+        this.requireMatchingNodeToken(existing);
+      }
       for (const n of nodesBefore) {
         if (existing && n.id === existing.id) continue;
         if (normalizeNodeEndpoint(n.endpoint) === normalized.endpoint && n.instanceId !== normalized.instanceId) {
@@ -20642,6 +22100,8 @@ var ExternalBinding = class {
       const forbiddenValues = [normalized.secret, normalized.uiToken];
       return this.host.withConnectionValidationSuspended("agy-tt-bind", async () => {
         await this.verifyPreparedRoute(op, routeBefore, signal);
+        const stagedTokenId = "reset:" + txId;
+        let preserveStaged = false;
         try {
           op.idle();
           signal?.throwIfAborted();
@@ -20660,7 +22120,7 @@ var ExternalBinding = class {
           tx = { ...tx, stage: "AWAITING_APPROVAL" };
           await op.saveTx(tx);
           op.idle();
-          const probe = await op.wait(this.host.probeChatCompletionsStatus({
+          const probe = commitReset ? { ok: true } : await op.wait(this.host.probeChatCompletionsStatus({
             customUrl: normalized.v1Url,
             expectedV1Url: normalized.v1Url,
             secretId: stagedId,
@@ -20706,8 +22166,19 @@ var ExternalBinding = class {
             activeNodeId: targetNodeId,
             binding: bound
           };
+          if (commitReset) {
+            if (!saveToken(stagedTokenId).stored || readNodeToken(stagedTokenId, this.options.storage)?.uiToken !== normalized.uiToken) {
+              throw new Error("Unable to stage device token");
+            }
+            const outcome = await commitReset();
+            preserveStaged = true;
+            if (outcome === "unknown" || !saveToken(targetNodeId).stored) throw new TtBindingError("RECOVERY_REQUIRED");
+          }
           await op.saveStore(boundStore);
+          if (commitReset) tryDeleteNodeToken(stagedTokenId, this.options.storage);
         } catch (error) {
+          if (preserveStaged) throw error;
+          if (commitReset) tryDeleteNodeToken(stagedTokenId, this.options.storage);
           op.check();
           if (error instanceof UnsafeCleanup) await op.recovery(tx, error);
           else await op.rollbackCredential(tx);
@@ -20719,7 +22190,7 @@ var ExternalBinding = class {
         const liveStore = cloneJson(op.expectedStore);
         const liveNode = liveStore.nodes.find((n) => n.id === targetNodeId);
         if (!liveNode) throw new Error("Committed node record missing");
-        const tokenResult = saveToken(targetNodeId);
+        const tokenResult = commitReset ? { stored: true, error: void 0 } : saveToken(targetNodeId);
         const result = {
           store: liveStore,
           record: cloneJson(liveStore.binding),
@@ -21126,10 +22597,7 @@ var ExternalBinding = class {
         await this.host.withConnectionValidationSuspended("agy-tt-delete", async () => {
           try {
             op.idle();
-            const restore = tx.originalSnapshot?.activeSecret?.original ?? null;
-            await op.remove(target.bridgeSecretId, restore);
-            op.idle();
-            this.host.restoreConnection(deriveRestoreSnapshot(tx.originalSnapshot, target.v1Url));
+            await op.removeNodeSecret(tx);
             const nodesAfter = nodesBefore.filter((n) => n.id !== target.id);
             this.host.removeBridgeProfile();
             const finalBinding = emptyBinding(txId, op.seq);
@@ -21172,8 +22640,7 @@ var ExternalBinding = class {
         await this.host.withConnectionValidationSuspended("agy-tt-delete", async () => {
           try {
             op.idle();
-            await op.remove(target.bridgeSecretId, null);
-            op.idle();
+            await op.removeNodeSecret(tx);
             const nodesAfter = nodesBefore.filter((n) => n.id !== target.id);
             const finalStore = this.buildInactiveDeleteResult(op, tx, storeBefore, nodesAfter);
             await op.saveStore(finalStore);
@@ -21232,6 +22699,50 @@ var ExternalBinding = class {
         store = cloneJson(outcome.store);
         binding = store.binding;
       }
+      if (binding.stage === "COMMITTING" && binding.operation === "update_credentials" && binding.stagedSecretId) {
+        const slot = "reset:" + binding.txId;
+        const staged = readNodeToken(slot, this.options.storage);
+        if (staged) {
+          const target = store.nodes.find((n) => n.id === binding.targetNodeId);
+          if (!target || validateStoredNodeToken(staged, { ...target, clientId: this.options.clientId })) {
+            return { status: "recovery_required" };
+          }
+          const probe = new TtNodeClient({
+            endpoint: target.endpoint,
+            clientId: staged.clientId,
+            uiToken: staged.uiToken,
+            fetchImpl: this.options.fetchImpl
+          });
+          try {
+            if ((await probe.getHealth(signal)).instanceId !== target.instanceId) return { status: "instance_mismatch" };
+            await probe.getAuthStatus(signal);
+            op.check();
+            const next = { ...target, bridgeSecretId: binding.stagedSecretId };
+            const promoted = {
+              ...binding,
+              stage: "BOUND",
+              opSeq: op.seq,
+              bridgeSecretId: next.bridgeSecretId,
+              stagedSecretId: null,
+              pendingDeleteSecretId: target.bridgeSecretId,
+              previousBinding: null,
+              operationSnapshot: null
+            };
+            writeNodeToken(target.id, staged, this.options.storage);
+            await op.saveStore({
+              ...store,
+              activeNodeId: target.id,
+              binding: promoted,
+              nodes: store.nodes.map((n) => n.id === target.id ? next : n)
+            });
+            store = cloneJson(op.expectedStore);
+            binding = store.binding;
+          } catch (error) {
+            if (!(error instanceof ExternalBridgeError && error.status === 401)) return { status: "node_offline" };
+          }
+          tryDeleteNodeToken(slot, this.options.storage);
+        }
+      }
       if (binding.stage === "COMMITTING" && binding.pendingDeleteSecretId && binding.targetNodeId) {
         const node2 = store.nodes.find((n) => n.id === binding.targetNodeId);
         if (node2 && store.activeNodeId === node2.id) {
@@ -21276,7 +22787,7 @@ var ExternalBinding = class {
               try {
                 signal?.throwIfAborted();
                 op.idle();
-                if (binding.pendingDeleteSecretId) await op.remove(binding.pendingDeleteSecretId, null);
+                if (binding.pendingDeleteSecretId) await op.removeNodeSecret(binding);
                 op.idle();
                 const nodesAfter = store.nodes.filter((n) => n.id !== binding.targetNodeId);
                 const finalStore = this.buildInactiveDeleteResult(op, binding, store, nodesAfter);
@@ -21628,7 +23139,7 @@ function mountExternalPanel(doc, actions) {
     const showNotice = v.error && v.errorScope !== "dialog" ? v.error : "";
     menuNotice.textContent = showNotice;
     drawerRecovery.hidden = !needsRecovery;
-    drawerReason.textContent = needsRecovery ? v.recoveryReason || "\u5B58\u5728\u672A\u5B8C\u6210\u7684\u7ED1\u5B9A\u4E8B\u52A1\uFF0C\u8BF7\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u91CD\u8BD5\u6062\u590D\u3002" : "";
+    drawerReason.textContent = needsRecovery ? v.recoveryReason || "\u5B58\u5728\u672A\u5B8C\u6210\u7684\u7ED1\u5B9A\u4E8B\u52A1\uFF0C\u8BF7\u70B9\u51FB\u300C\u4E00\u952E\u91CD\u8BD5\u6062\u590D\u300D\u3002" : "";
     drawerRetry.disabled = v.working;
   }
   function dispose() {
@@ -21940,13 +23451,12 @@ function mapRemoteDeltaRecordToLedgerRecord(raw, localId, targetNodeId, nodeName
   const cachedWriteTokens = nonNegativeInt(raw.cachedWriteTokens);
   const outputTokens = nonNegativeInt(raw.outputTokens);
   const thoughtTokens = nonNegativeInt(raw.thoughtTokens);
-  const computedTotal = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens + thoughtTokens;
-  const totalTokens = nonNegativeInt(raw.totalTokens) || computedTotal;
+  const { accountedTotalTokens: totalTokens, outputWithThoughtTokens, visibleOutputTokens } = resolveUsageAccounting({ ...raw, cachedReadTokens });
   const ttftMs = nullablePositiveNumber(raw.ttftMs);
   const generationMs = nullablePositiveNumber(raw.generationMs);
   const elapsedMs = nonNegativeInt(raw.durationMs ?? raw.elapsedMs);
   const rawRate = raw.tokensPerSecond ?? raw.tokensPerSec;
-  const tokensPerSec = typeof rawRate === "number" && Number.isFinite(rawRate) && rawRate >= 0 ? Math.round(rawRate * 10) / 10 : computeTokensPerSec(outputTokens, thoughtTokens, generationMs, elapsedMs);
+  const tokensPerSec = typeof rawRate === "number" && Number.isFinite(rawRate) && rawRate >= 0 ? Math.round(rawRate * 10) / 10 : computeTokensPerSec(outputWithThoughtTokens, 0, generationMs, elapsedMs);
   const cacheHitRate = typeof raw.cacheHitRate === "number" && Number.isFinite(raw.cacheHitRate) ? Math.round(Math.min(100, Math.max(0, raw.cacheHitRate)) * 10) / 10 : computeCacheHitRate(inputTokens, cachedReadTokens);
   const contextUsed = nullablePositiveNumber(raw.contextUsed);
   const contextSize = nullablePositiveNumber(raw.contextSize);
@@ -21963,6 +23473,10 @@ function mapRemoteDeltaRecordToLedgerRecord(raw, localId, targetNodeId, nodeName
   const ts = Number.isFinite(tsRaw) && tsRaw > 0 ? Math.trunc(tsRaw) : Date.now();
   return {
     id: localId,
+    visibleOutputTokens,
+    outcome: raw.outcome === "cancelled" || raw.outcome === "disconnected" ? raw.outcome : "completed",
+    ...raw.usageMissing === true ? { usageMissing: true } : {},
+    ...typeof raw.turnId === "string" ? { turnId: raw.turnId } : {},
     ts,
     modelId: normalizeModelId(raw.model ?? raw.modelId) || "unknown",
     shortSessionId,
@@ -22752,6 +24266,109 @@ var TtUsageSync = class {
 // src/tt-ui-extension/tt-console-client.ts
 var TT_SAVED_LOCAL_WAIT_SYNC_NOTICE = "\u914D\u7F6E\u5DF2\u672C\u5730\u4FDD\u5B58\uFF0C\u5F85\u8282\u70B9\u7A7A\u95F2\u81EA\u52A8\u540C\u6B65";
 var TT_INSECURE_TRANSPORT_ERROR = "\u516C\u7F51\u660E\u6587 HTTP \u7981\u6B62\u6B64\u654F\u611F\u64CD\u4F5C\uFF0C\u8BF7\u6539\u7528 HTTPS\u3001\u5C40\u57DF\u7F51\u3001VPN \u6216 SSH \u96A7\u9053\u3002";
+var TT_ADMIN_REQUIRED_ERROR = "\u5F53\u524D\u8BBE\u5907\u4E3A\u666E\u901A\u6210\u5458\uFF0C\u4EC5\u9996\u4E2A\u7BA1\u7406\u5458\u8BBE\u5907\u53EF\u6267\u884C\u6B64\u8282\u70B9\u7BA1\u7406\u64CD\u4F5C\u3002";
+var TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY = "agy-tavern-bridge-tt:disabled-tool-prompts";
+var TEMPLATE_STORAGE_ERROR = "\u65E0\u6CD5\u5728\u672C\u673A\u4FDD\u5B58\u7981\u7528\u5DE5\u5177\u6A21\u677F\uFF0C\u8BF7\u68C0\u67E5\u6D4F\u89C8\u5668\u5B58\u50A8\u6743\u9650\u548C\u5269\u4F59\u7A7A\u95F4\u540E\u91CD\u8BD5\u3002";
+function stripDisabledToolPromptsForRemote(config) {
+  const normalized = normalizePromptLayersConfig(config);
+  if (!Array.isArray(normalized.toolPrompts) || normalized.toolPrompts.length === 0) {
+    return normalized;
+  }
+  const enabledOnly = normalized.toolPrompts.filter((item) => item.enabled === true);
+  if (enabledOnly.length === normalized.toolPrompts.length) {
+    return normalized;
+  }
+  return {
+    ...normalized,
+    toolPrompts: enabledOnly
+  };
+}
+function mergeLocalDisabledToolPrompts(payload, localItems) {
+  if (!Array.isArray(localItems) || localItems.length === 0) return payload;
+  const localDisabled = localItems.filter((item) => item && item.enabled !== true);
+  if (localDisabled.length === 0) return payload;
+  const remoteItems = Array.isArray(payload.config.toolPrompts) ? payload.config.toolPrompts : [];
+  const seenIds = new Set(remoteItems.map((item) => item.id));
+  const merged = remoteItems.map((item) => {
+    if (item.enabled !== true && !item.content.trim()) {
+      const localMatch = localDisabled.find((d) => d.id === item.id);
+      if (localMatch) return { ...localMatch, enabled: false };
+    }
+    return item;
+  });
+  for (const item of localDisabled) {
+    if (!seenIds.has(item.id)) {
+      merged.push({ ...item, enabled: false });
+      seenIds.add(item.id);
+    }
+  }
+  return {
+    ...payload,
+    config: {
+      ...payload.config,
+      toolPrompts: merged
+    }
+  };
+}
+function promptLayersRemoteFingerprint(config) {
+  return JSON.stringify(stripDisabledToolPromptsForRemote(config));
+}
+function classifyConfigSyncError(error) {
+  if (error instanceof ExternalBridgeError) {
+    const cleanMessage = error.message && error.message !== error.kind ? error.message : void 0;
+    if (error.kind === "timeout") {
+      return {
+        reason: "timeout",
+        status: error.status,
+        serverCode: error.serverCode,
+        ...cleanMessage ? { message: cleanMessage } : {}
+      };
+    }
+    if (error.kind === "offline") {
+      return {
+        reason: "offline",
+        status: error.status,
+        serverCode: error.serverCode,
+        ...cleanMessage ? { message: cleanMessage } : {}
+      };
+    }
+    if (error.kind === "network") {
+      return {
+        reason: "network",
+        status: error.status,
+        serverCode: error.serverCode,
+        ...cleanMessage ? { message: cleanMessage } : {}
+      };
+    }
+    if (error.kind === "bad_request" || error.status === 400) {
+      return {
+        reason: "validation_error",
+        status: error.status ?? 400,
+        serverCode: error.serverCode,
+        ...cleanMessage ? { message: cleanMessage } : {}
+      };
+    }
+    if (error.kind === "busy" || error.status === 409) {
+      const isConflict = error.serverCode === "stale_config_revision" || error.serverCode === "config_conflict";
+      return {
+        reason: isConflict ? "conflict" : "busy",
+        status: error.status ?? 409,
+        serverCode: error.serverCode,
+        ...cleanMessage ? { message: cleanMessage } : {}
+      };
+    }
+    return {
+      reason: "other",
+      status: error.status,
+      serverCode: error.serverCode,
+      ...cleanMessage ? { message: cleanMessage } : {}
+    };
+  }
+  return {
+    reason: "other",
+    ...error instanceof Error && error.message ? { message: error.message } : {}
+  };
+}
 function mergeTtAccount(previous, next, login = false) {
   const state = next.remoteAuthState ?? next.authState;
   const signedOut = state === "unauthenticated" || !state && next.authenticated === false;
@@ -22760,8 +24377,13 @@ function mergeTtAccount(previous, next, login = false) {
   const reset = login || signedOut || switched;
   const prior = reset ? null : previous.quota;
   const incoming = next.quota;
-  const usable = incoming?.available && !incoming.error;
-  const newer = !prior?.available || prior.error || (incoming?.fetchedAt ?? -1) >= (prior.fetchedAt ?? -1);
+  const usable = Boolean(incoming?.available && !incoming.error);
+  const incomingFetchedAt = typeof incoming?.fetchedAt === "number" && Number.isFinite(incoming.fetchedAt) ? incoming.fetchedAt : null;
+  const priorFetchedAt = typeof prior?.fetchedAt === "number" && Number.isFinite(prior.fetchedAt) ? prior.fetchedAt : null;
+  const newer = !prior?.available || Boolean(prior.error) || (incomingFetchedAt ?? -1) >= (priorFetchedAt ?? -1);
+  const strictlyNewer = !prior?.available || Boolean(prior.error) || incomingFetchedAt !== null && (priorFetchedAt === null || incomingFetchedAt > priorFetchedAt);
+  const quotaFromServer = !signedOut && usable && newer;
+  const quotaFreshFromServer = !signedOut && usable && strictlyNewer;
   const authenticated = !signedOut && Boolean(login || state === "authenticated" || next.authenticated || label || usable || previous.authenticated);
   const authState = signedOut ? "unauthenticated" : authenticated ? "authenticated" : state === "unknown" || !state && previous.authState === "unknown" ? "unknown" : "unauthenticated";
   return {
@@ -22769,7 +24391,9 @@ function mergeTtAccount(previous, next, login = false) {
     authState,
     accountLabel: signedOut ? "" : label || (reset ? "" : previous.accountLabel || ""),
     authenticated,
-    quota: signedOut ? null : usable && newer ? incoming : prior ?? null
+    quota: signedOut ? null : quotaFromServer ? incoming : prior ?? null,
+    quotaFromServer,
+    quotaFreshFromServer
   };
 }
 var EMPTY_QUOTA2 = {
@@ -22816,6 +24440,8 @@ function describeClientError(error, fallback) {
     switch (error.kind) {
       case "insecure_transport_forbidden":
         return TT_INSECURE_TRANSPORT_ERROR;
+      case "forbidden":
+        return error.serverCode === "admin_required" ? TT_ADMIN_REQUIRED_ERROR : "\u8282\u70B9\u62D2\u7EDD\u8BBF\u95EE\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u4E0E\u8282\u70B9\u914D\u7F6E\u3002";
       case "acp_auth_required":
         return "\u8282\u70B9\u9700\u8981\u767B\u5F55 ACP\uFF0C\u8BF7\u5148\u5B8C\u6210\u767B\u5F55\u540E\u91CD\u8BD5\u3002";
       case "unauthorized":
@@ -22825,7 +24451,7 @@ function describeClientError(error, fallback) {
       case "not_found":
         return error.serverCode === "session_not_found" ? "\u672A\u627E\u5230\u5BF9\u5E94\u4F1A\u8BDD\u7684\u63D0\u793A\u8BCD\u8BB0\u5F55\uFF08\u53EF\u80FD\u5DF2\u8FC7\u671F\u6216\u88AB\u6E05\u7406\uFF09\u3002" : "\u8BE5\u8282\u70B9\u5C1A\u672A\u5347\u7EA7\u63A7\u5236\u53F0\u63A5\u53E3\uFF0C\u8BF7\u5347\u7EA7 remote-node \u540E\u91CD\u8BD5\u3002";
       case "busy":
-        return "\u8282\u70B9\u6B63\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+        return error.serverCode === "cannot_revoke_last_admin" ? "\u4E0D\u80FD\u540A\u9500\u6700\u540E\u4E00\u4E2A\u7BA1\u7406\u5458\u8BBE\u5907\u3002" : "\u8282\u70B9\u6B63\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
       case "rate_limited":
         return error.retryAfterSec && error.retryAfterSec > 0 ? "\u8BF7\u6C42\u9891\u7E41\uFF0C\u8BF7\u7B49\u5F85 " + error.retryAfterSec + " \u79D2\u518D\u8BD5\u3002" : "\u8BF7\u6C42\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
       case "network":
@@ -22875,12 +24501,97 @@ function createTtConsoleClient(options) {
     return { ...quota, cooldownRemainingSec: Math.min(quota.cooldownRemainingSec, remaining) };
   }
   const confirmed = /* @__PURE__ */ new Map();
+  const confirmedPromptLayers = /* @__PURE__ */ new Map();
   const configQueues = /* @__PURE__ */ new Map();
   const configKey = (node) => [preferences.getClientId(), node.nodeId, node.instanceId].join(":");
+  const chatDisabledToolPromptsMem = /* @__PURE__ */ new Map();
+  const chatDisabledKey = (node, chatKey) => configKey(node) + "::" + chatKey.trim();
+  function readPersistedChatDisabledMap(required = false) {
+    const out = {};
+    try {
+      const raw = host.getStorage()?.getItem(TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.v === 1 && parsed.chats && typeof parsed.chats === "object" && !Array.isArray(parsed.chats)) {
+          for (const [k, entry] of Object.entries(parsed.chats)) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+            const rec = entry;
+            const items = normalizeToolPromptItems(rec.items).filter((item) => item.enabled !== true);
+            if (items.length === 0) continue;
+            const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+            out[k] = { updatedAt, items };
+          }
+        } else if (required) {
+          throw new Error(TEMPLATE_STORAGE_ERROR);
+        }
+      }
+    } catch {
+      if (required) throw new Error(TEMPLATE_STORAGE_ERROR);
+    }
+    return out;
+  }
+  function writePersistedChatDisabledMap(map, required = false) {
+    try {
+      const storage = host.getStorage();
+      if (!storage) throw new Error(TEMPLATE_STORAGE_ERROR);
+      if (Object.keys(map).length === 0) {
+        storage.removeItem(TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY);
+        return;
+      }
+      storage.setItem(TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY, JSON.stringify({ v: 1, chats: map }));
+    } catch {
+      if (required) throw new Error(TEMPLATE_STORAGE_ERROR);
+    }
+  }
+  function getChatDisabledToolPrompts(node, chatKey) {
+    const key = chatDisabledKey(node, chatKey);
+    const inMem = chatDisabledToolPromptsMem.get(key);
+    if (inMem) return inMem.items.map((item) => ({ ...item, enabled: false }));
+    const persisted = readPersistedChatDisabledMap()[key];
+    if (!persisted) return [];
+    chatDisabledToolPromptsMem.set(key, persisted);
+    return persisted.items.map((item) => ({ ...item, enabled: false }));
+  }
+  function setChatDisabledToolPrompts(node, chatKey, items) {
+    const key = chatDisabledKey(node, chatKey);
+    const disabled = normalizeToolPromptItems(items).filter((item) => item.enabled !== true);
+    const persisted = readPersistedChatDisabledMap(disabled.length > 0);
+    if (disabled.length === 0) {
+      chatDisabledToolPromptsMem.delete(key);
+      delete persisted[key];
+    } else {
+      const entry = { updatedAt: now(), items: disabled };
+      persisted[key] = entry;
+      writePersistedChatDisabledMap(persisted, true);
+      chatDisabledToolPromptsMem.set(key, entry);
+      return;
+    }
+    writePersistedChatDisabledMap(persisted);
+  }
+  function clearNodeChatDisabledToolPrompts(node) {
+    const prefix = configKey(node) + "::";
+    for (const k of Array.from(chatDisabledToolPromptsMem.keys())) {
+      if (k.startsWith(prefix)) chatDisabledToolPromptsMem.delete(k);
+    }
+    const persisted = readPersistedChatDisabledMap();
+    let changed = false;
+    for (const k of Object.keys(persisted)) {
+      if (k.startsWith(prefix)) {
+        delete persisted[k];
+        changed = true;
+      }
+    }
+    if (changed) writePersistedChatDisabledMap(persisted);
+  }
   function isCurrent(a) {
     return host.getActiveAuth() === a && host.getActiveNodeId() === a.nodeId;
   }
   let mutationSeq = 0, statusSeq = 0, quotaSeq = 0;
+  const quotaForbidden = /* @__PURE__ */ new Set();
+  const supportsQuotaRefresh = () => {
+    const active2 = host.getActiveAuth();
+    return host.supportsQuotaRefresh?.() !== false && !(active2 && quotaForbidden.has(configKey(active2)));
+  };
   let quotaInFlight = null;
   function beginAccountRequest(a) {
     const seq = ++mutationSeq;
@@ -22973,10 +24684,22 @@ function createTtConsoleClient(options) {
     const node = host.getNodes().find((n) => n.id === nodeId);
     if (!node) return;
     const key = configKey({ nodeId, instanceId: node.instanceId });
-    const rev = preferences.getRevision();
+    const snap = preferences.getSnapshot();
+    const rev = snap.revision;
     const last = confirmed.get(key);
-    if (appliedConfigRevision === rev) confirmed.set(key, { revision: rev, runtimeGeneration });
-    else if (last?.runtimeGeneration !== runtimeGeneration || appliedConfigRevision !== void 0) confirmed.delete(key);
+    const lastPrompt = confirmedPromptLayers.get(key);
+    if (lastPrompt && (lastPrompt.runtimeGeneration !== runtimeGeneration || appliedConfigRevision !== void 0 && (typeof appliedConfigRevision !== "number" || appliedConfigRevision < lastPrompt.revision))) {
+      confirmedPromptLayers.delete(key);
+    }
+    if (appliedConfigRevision === rev) {
+      if (snap.promptLayers.initialized && confirmedPromptLayers.get(key)?.fingerprint !== promptLayersRemoteFingerprint(snap.promptLayers.config)) {
+        confirmed.delete(key);
+        return;
+      }
+      confirmed.set(key, { revision: rev, runtimeGeneration });
+    } else if (last?.runtimeGeneration !== runtimeGeneration || appliedConfigRevision !== void 0) {
+      confirmed.delete(key);
+    }
   }
   function hasPendingConfigSync() {
     const snap = preferences.getSnapshot();
@@ -22984,8 +24707,28 @@ function createTtConsoleClient(options) {
     const a = host.getActiveAuth();
     return !a || confirmed.get(configKey(a))?.revision !== snap.revision;
   }
+  function hasPendingPromptLayersSync(a = host.getActiveAuth()) {
+    const snap = preferences.getSnapshot();
+    if (snap.promptLayers.initialized !== true) return false;
+    if (!a) return true;
+    const entry = confirmedPromptLayers.get(configKey(a));
+    if (!entry) return true;
+    return entry.fingerprint !== promptLayersRemoteFingerprint(snap.promptLayers.config);
+  }
+  function formatLocalSyncFailureToast(result) {
+    if (result.reason === "validation_error") {
+      const detail = result.message || (result.serverCode === "AGENTS_MD_TOO_LARGE" ? "AGENTS.md \u8D85\u51FA 24,000 \u5B57\u8282\u4E0A\u9650" : "");
+      return detail ? "\u914D\u7F6E\u5DF2\u672C\u5730\u4FDD\u5B58\uFF0C\u4F46\u672A\u901A\u8FC7\u8282\u70B9\u6821\u9A8C\uFF1A" + detail : "\u914D\u7F6E\u5DF2\u672C\u5730\u4FDD\u5B58\uFF0C\u4F46\u672A\u901A\u8FC7\u8282\u70B9\u6821\u9A8C\uFF0C\u8BF7\u68C0\u67E5\u914D\u7F6E\u540E\u91CD\u8BD5";
+    }
+    if (result.reason === "conflict") {
+      return "\u914D\u7F6E\u7248\u672C\u51B2\u7A81\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u6216\u7A0D\u540E\u91CD\u8BD5\u540C\u6B65";
+    }
+    return TT_SAVED_LOCAL_WAIT_SYNC_NOTICE;
+  }
   async function pushConfigSnapshot(activeAuth, key, opts) {
     const snap = preferences.getSnapshot();
+    const sanitizedPromptLayers = snap.promptLayers.initialized === true ? stripDisabledToolPromptsForRemote(snap.promptLayers.config) : void 0;
+    const sentFingerprint = sanitizedPromptLayers ? JSON.stringify(sanitizedPromptLayers) : null;
     const client = opts.timeoutMs ? new TtNodeClient({
       endpoint: activeAuth.endpoint,
       uiToken: activeAuth.uiToken,
@@ -23004,45 +24747,104 @@ function createTtConsoleClient(options) {
             acpKeepAlive: snap.preferences.acpKeepAlive,
             compatAssistantPrefill: snap.preferences.compatAssistantPrefill
           },
-          ...snap.promptLayers.initialized === true ? { promptLayers: snap.promptLayers.config } : {}
+          ...sanitizedPromptLayers ? { promptLayers: sanitizedPromptLayers } : {}
         },
         host.getSignal()
       );
-      if (!isCurrent(activeAuth) || key !== configKey(activeAuth)) return false;
+      if (!isCurrent(activeAuth) || key !== configKey(activeAuth)) {
+        return {
+          ok: false,
+          reason: "other",
+          promptLayersDirty: hasPendingPromptLayersSync()
+        };
+      }
+      if (sentFingerprint !== null && applied.promptLayers !== void 0) {
+        const remote = "config" in applied.promptLayers ? applied.promptLayers.config : applied.promptLayers;
+        if (promptLayersRemoteFingerprint(remote) !== sentFingerprint) {
+          confirmed.delete(key);
+          confirmedPromptLayers.delete(key);
+          return { ok: false, reason: "conflict", promptLayersDirty: true };
+        }
+      }
       confirmed.set(key, { revision: snap.revision, runtimeGeneration: applied.runtimeGeneration });
+      if (sentFingerprint !== null) {
+        confirmedPromptLayers.set(key, {
+          revision: snap.revision,
+          runtimeGeneration: applied.runtimeGeneration,
+          fingerprint: sentFingerprint
+        });
+      }
       if (applied.preferences && preferences.getRevision() === snap.revision) {
         host.onPreferencesApplied?.(applied.preferences);
       }
-      return true;
-    } catch {
-      confirmed.delete(key);
-      return false;
+      return { ok: true, reason: "ok", promptLayersDirty: false };
+    } catch (error) {
+      const classified = classifyConfigSyncError(error);
+      if (isCurrent(activeAuth) && key === configKey(activeAuth)) {
+        confirmed.delete(key);
+        if (classified.reason === "conflict" && confirmedPromptLayers.get(key)?.fingerprint !== sentFingerprint) {
+          confirmedPromptLayers.delete(key);
+        }
+      }
+      return {
+        ok: false,
+        ...classified,
+        promptLayersDirty: hasPendingPromptLayersSync(activeAuth)
+      };
     }
   }
-  async function syncConfigIfDirty(opts = {}, a = host.getActiveAuth()) {
-    if (!a || !isCurrent(a) || host.isOffline()) {
-      if (opts.silent === false) host.toast(TT_SAVED_LOCAL_WAIT_SYNC_NOTICE);
-      return false;
+  async function syncConfigIfDirtyDetailed(opts = {}, a = host.getActiveAuth()) {
+    if (!a || !isCurrent(a)) {
+      const res = {
+        ok: false,
+        reason: "offline",
+        promptLayersDirty: hasPendingPromptLayersSync(a)
+      };
+      if (opts.silent === false) host.toast(formatLocalSyncFailureToast(res));
+      return res;
+    }
+    if (host.isOffline() && opts.forceAttempt !== true) {
+      const res = {
+        ok: false,
+        reason: "offline",
+        promptLayersDirty: hasPendingPromptLayersSync(a)
+      };
+      if (opts.silent === false) host.toast(formatLocalSyncFailureToast(res));
+      return res;
     }
     const key = configKey(a);
-    const previous = configQueues.get(key) ?? Promise.resolve(true);
+    const previous = configQueues.get(key) ?? Promise.resolve({
+      ok: true,
+      reason: "ok",
+      promptLayersDirty: false
+    });
     const task = previous.then(async () => {
-      while (isCurrent(a) && key === configKey(a) && !host.isOffline()) {
-        if (!hasPendingConfigSync()) return true;
+      while (isCurrent(a) && key === configKey(a) && (!host.isOffline() || opts.forceAttempt === true)) {
+        if (!hasPendingConfigSync()) {
+          return { ok: true, reason: "ok", promptLayersDirty: false };
+        }
         const revision = preferences.getRevision();
-        const ok = await pushConfigSnapshot(a, key, opts);
-        if (preferences.getRevision() === revision) return ok;
+        const res = await pushConfigSnapshot(a, key, opts);
+        if (preferences.getRevision() === revision) return res;
       }
-      return false;
+      return {
+        ok: false,
+        reason: host.isOffline() ? "offline" : "other",
+        promptLayersDirty: hasPendingPromptLayersSync(a)
+      };
     });
     configQueues.set(key, task);
     try {
-      const ok = await task;
-      if (!ok && opts.silent === false) host.toast(TT_SAVED_LOCAL_WAIT_SYNC_NOTICE);
-      return ok;
+      const res = await task;
+      if (!res.ok && opts.silent === false) host.toast(formatLocalSyncFailureToast(res));
+      return res;
     } finally {
       if (configQueues.get(key) === task) configQueues.delete(key);
     }
+  }
+  async function syncConfigIfDirty(opts = {}, a = host.getActiveAuth()) {
+    const res = await syncConfigIfDirtyDetailed(opts, a);
+    return res.ok;
   }
   function mapNodeTestToResponse(result, node) {
     const reachable = result.health.reachable;
@@ -23064,11 +24866,31 @@ function createTtConsoleClient(options) {
       ...node.allowInsecurePublicHttp ? { explanation: "\u8BE5\u8282\u70B9\u901A\u8FC7\u516C\u7F51\u660E\u6587 HTTP \u8FDE\u63A5\u3002" } : {}
     };
   }
+  const supportsHostLanAccess = () => host.supportsHostLanAccess?.() === true;
+  async function hostLan(payload) {
+    const active2 = host.getActiveAuth();
+    if (!active2 || !isCurrent(active2) || !supportsHostLanAccess()) throw new Error("host_lan_access_unavailable");
+    try {
+      const result = payload ? await active2.client.updateHostLanAccess(payload, host.getSignal()) : await active2.client.getHostLanAccess(host.getSignal());
+      if (!isCurrent(active2)) throw new Error("active_node_changed");
+      return result;
+    } catch (error) {
+      const message = error instanceof ExternalBridgeError && error.serverCode === "PASSWORD_REQUIRED" ? "\u8BF7\u5148\u8BBE\u7F6E SillyTavern \u8BBF\u95EE\u5BC6\u7801\u3002" : describeClientError(error, "\u65E0\u6CD5\u7BA1\u7406\u5BBF\u4E3B\u673A\u5C40\u57DF\u7F51\u8BBF\u95EE\u3002");
+      return normalizeLanAccess({ message, readable: false, allowNoPassword: false });
+    }
+  }
   const adapter = {
+    supportsHostLanAccess,
+    getLanAccessStatus: () => hostLan(),
+    updateLanAccess: hostLan,
+    setLanAccess: hostLan,
     noteQuotaSnapshot,
     syncConfigIfDirty,
+    syncConfigIfDirtyDetailed,
+    clearNodeChatDisabledToolPrompts,
     noteRemoteRuntimeState,
     hasPendingConfigSync,
+    hasPendingPromptLayersSync,
     /* ---------------------------------------------------------------- *
      * Usage Dashboard / Scope / Clear / Archive (local IndexedDB store)
      * ---------------------------------------------------------------- */
@@ -23215,6 +25037,72 @@ function createTtConsoleClient(options) {
     /* ---------------------------------------------------------------- *
      * Preferences & Prompt Layers (local-first + /tt/ui/config/apply)
      * ---------------------------------------------------------------- */
+    async getNodePromptProfile() {
+      const target = host.getActiveAuth();
+      if (!target || host.isOffline()) {
+        return { ok: false, error: "\u5F53\u524D\u672A\u8FDE\u63A5\u5230\u8FD0\u884C\u8282\u70B9\u3002" };
+      }
+      try {
+        const res = await target.client.getPromptProfile(host.getSignal());
+        const normalized = normalizeNodePromptProfileSnapshot(res.promptProfile);
+        if (normalized) {
+          return { ok: true, promptProfile: { ...normalized, nodeId: target.nodeId } };
+        }
+        return {
+          ok: true,
+          promptProfile: buildLegacyNodePromptProfileSnapshot(target.nodeId)
+        };
+      } catch (error) {
+        if (error instanceof ExternalBridgeError && error.status === 404) {
+          return {
+            ok: true,
+            promptProfile: buildLegacyNodePromptProfileSnapshot(target.nodeId)
+          };
+        }
+        return { ok: false, error: describeClientError(error, "\u8BFB\u53D6\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u5931\u8D25\u3002") };
+      }
+    },
+    async updateNodePromptProfile(patch) {
+      const target = host.getActiveAuth();
+      if (!target || host.isOffline()) {
+        return { ok: false, error: "\u5F53\u524D\u672A\u8FDE\u63A5\u5230\u8FD0\u884C\u8282\u70B9\uFF0C\u65E0\u6CD5\u4FEE\u6539\u8282\u70B9\u6863\u4F4D\u3002" };
+      }
+      if (patch.nodeId && patch.nodeId !== target.nodeId) {
+        return {
+          ok: false,
+          errorCode: "NODE_MISMATCH",
+          error: "\u5F53\u524D\u6D3B\u8DC3\u8282\u70B9\u5DF2\u5207\u6362\uFF0C\u8BF7\u5237\u65B0\u6700\u65B0\u8282\u70B9\u72B6\u6001\u540E\u518D\u8BD5\u3002"
+        };
+      }
+      const { nodeId: _ignored, ...nodePatch } = patch;
+      try {
+        const res = await target.client.updatePromptProfile(nodePatch, host.getSignal());
+        const normalized = normalizeNodePromptProfileSnapshot(res.promptProfile);
+        return {
+          ok: res.ok === true,
+          promptProfile: normalized ? { ...normalized, nodeId: target.nodeId } : null,
+          processRestarted: res.processRestarted === true,
+          sessionResetRequired: res.sessionResetRequired === true
+        };
+      } catch (error) {
+        const errCode = error instanceof ExternalBridgeError ? error.serverCode ?? "" : "";
+        let latest = null;
+        if (error instanceof ExternalBridgeError && error.status === 409) {
+          try {
+            const refreshed = await target.client.getPromptProfile(host.getSignal());
+            const normalized = normalizeNodePromptProfileSnapshot(refreshed.promptProfile);
+            if (normalized) latest = { ...normalized, nodeId: target.nodeId };
+          } catch {
+          }
+        }
+        return {
+          ok: false,
+          ...errCode ? { errorCode: errCode } : {},
+          error: describeClientError(error, "\u4FEE\u6539\u8282\u70B9\u63D0\u793A\u8BCD\u6863\u4F4D\u5931\u8D25\u3002"),
+          ...latest ? { promptProfile: latest } : {}
+        };
+      }
+    },
     async setAcpPreferences(payload) {
       const patch = typeof payload === "boolean" ? { compatAssistantPrefill: payload } : payload ?? {};
       const target = host.getActiveAuth();
@@ -23245,7 +25133,9 @@ function createTtConsoleClient(options) {
               { scope: "chat", chatKey: opts.chatKey },
               host.getSignal()
             );
-            return normalizeAcpPromptLayersPayload(remote);
+            const normalized = normalizeAcpPromptLayersPayload(remote);
+            const localDisabled = normalized.hasOverride ? getChatDisabledToolPrompts(activeAuth, opts.chatKey) : preferences.getSnapshot().promptLayers.config.toolPrompts;
+            return mergeLocalDisabledToolPrompts(normalized, localDisabled);
           } catch {
           }
         }
@@ -23266,7 +25156,10 @@ function createTtConsoleClient(options) {
           await preferences.updatePromptLayers(normalized.config, { markInitialized: true });
           return local();
         }
-        return hasPendingConfigSync() ? local() : normalized;
+        return hasPendingConfigSync() ? local() : mergeLocalDisabledToolPrompts(
+          normalized,
+          preferences.getSnapshot().promptLayers.config.toolPrompts
+        );
       } catch {
         return local();
       }
@@ -23278,12 +25171,35 @@ function createTtConsoleClient(options) {
         if (!activeAuth || host.isOffline()) {
           throw new Error("\u8282\u70B9\u79BB\u7EBF\uFF0C\u65E0\u6CD5\u4FDD\u5B58\u5F53\u524D\u5BF9\u8BDD\u7684\u72EC\u7ACB\u63D0\u793A\u8BCD\u8986\u76D6\u3002");
         }
-        const saved = await activeAuth.client.savePromptLayers(
-          config,
-          { scope: "chat", chatKey: opts.chatKey, chatLabel: opts.chatLabel },
-          host.getSignal()
+        const normalizedFull = normalizePromptLayersConfig(config);
+        const previousDisabled = getChatDisabledToolPrompts(activeAuth, opts.chatKey);
+        const previousIds = new Set(previousDisabled.map((item) => item.id));
+        const disabled = normalizedFull.toolPrompts?.filter((item) => !item.enabled) ?? [];
+        const added = disabled.filter((item) => !previousIds.has(item.id));
+        if (added.length) {
+          setChatDisabledToolPrompts(activeAuth, opts.chatKey, [...previousDisabled, ...added]);
+        }
+        const sanitizedForRemote = stripDisabledToolPromptsForRemote(normalizedFull);
+        let saved;
+        try {
+          saved = await activeAuth.client.savePromptLayers(
+            sanitizedForRemote,
+            { scope: "chat", chatKey: opts.chatKey, chatLabel: opts.chatLabel },
+            host.getSignal()
+          );
+        } catch (error) {
+          if (added.length && error instanceof ExternalBridgeError && error.status && error.kind !== "timeout") {
+            setChatDisabledToolPrompts(activeAuth, opts.chatKey, previousDisabled);
+          }
+          throw error;
+        }
+        if (previousDisabled.length || !disabled.length) {
+          setChatDisabledToolPrompts(activeAuth, opts.chatKey, disabled);
+        }
+        return mergeLocalDisabledToolPrompts(
+          normalizeAcpPromptLayersPayload(saved),
+          normalizedFull.toolPrompts
         );
-        return normalizeAcpPromptLayersPayload(saved);
       }
       const target = host.getActiveAuth();
       const updated = await preferences.updatePromptLayers(config, { markInitialized: true });
@@ -23296,7 +25212,27 @@ function createTtConsoleClient(options) {
         throw new Error("\u8282\u70B9\u79BB\u7EBF\uFF0C\u65E0\u6CD5\u5207\u6362\u5BF9\u8BDD\u72EC\u7ACB\u63D0\u793A\u8BCD\u5B9A\u5236\u3002");
       }
       const res = await activeAuth.client.updatePromptLayersChatOverride(request, host.getSignal());
-      return normalizeAcpPromptLayersPayload(res);
+      const normalized = normalizeAcpPromptLayersPayload(res);
+      const chatKey = typeof request.chatKey === "string" ? request.chatKey.trim() : "";
+      if (chatKey) {
+        if (request.action === "reset") {
+          setChatDisabledToolPrompts(activeAuth, chatKey, []);
+          return mergeLocalDisabledToolPrompts(
+            normalized,
+            preferences.getSnapshot().promptLayers.config.toolPrompts
+          );
+        }
+        if (request.action === "enable") {
+          if (request.copyFrom === "empty") {
+            setChatDisabledToolPrompts(activeAuth, chatKey, []);
+            return normalized;
+          }
+          const globalItems = preferences.getSnapshot().promptLayers.config.toolPrompts;
+          setChatDisabledToolPrompts(activeAuth, chatKey, globalItems);
+          return mergeLocalDisabledToolPrompts(normalized, globalItems);
+        }
+      }
+      return normalized;
     },
     async triggerPromptLayersTail(opts) {
       const activeAuth = host.getActiveAuth();
@@ -23452,7 +25388,10 @@ function createTtConsoleClient(options) {
       const target = host.getNodes().find((n) => n.id === id);
       const res = await host.deleteNode(id);
       if (res.ok && target) {
-        confirmed.delete(configKey({ nodeId: id, instanceId: target.instanceId }));
+        const key = configKey({ nodeId: id, instanceId: target.instanceId });
+        confirmed.delete(key);
+        confirmedPromptLayers.delete(key);
+        clearNodeChatDisabledToolPrompts({ nodeId: id, instanceId: target.instanceId });
         await usageStore.recordNodeMeta({
           nodeId: target.id,
           instanceId: target.instanceId,
@@ -23465,6 +25404,56 @@ function createTtConsoleClient(options) {
         ...res.error ? { error: res.error } : {},
         ...res.errorCode ? { errorCode: res.errorCode } : {}
       });
+    },
+    async supportsPairingReset(id) {
+      const node = host.getNodes().find((n) => n.id === id);
+      if (!node || !host.resetPairing || !allowsRemoteWebLogin(node.endpoint)) return false;
+      const health = await createClientForNode(node)?.getHealth(host.getSignal());
+      return health?.instanceId === node.instanceId && health.capabilities?.pairingReset === true;
+    },
+    async resetAcpNodePairing(id) {
+      const node = host.getNodes().find((n) => n.id === id);
+      if (!node || !host.resetPairing || !allowsRemoteWebLogin(node.endpoint)) return { ok: false };
+      const client = createClientForNode(node);
+      return client ? host.resetPairing(node, client) : { ok: false, error: "\u8282\u70B9\u672A\u8FDE\u63A5\u3002" };
+    },
+    async exportAcpNodePairing(id) {
+      const node = host.getNodes().find((n) => n.id === id);
+      if (!node) {
+        return { ok: false, errorCode: "NODE_NOT_FOUND", error: "\u76EE\u6807\u8282\u70B9\u4E0D\u5B58\u5728\u3002" };
+      }
+      const client = createClientForNode(node);
+      if (!client) {
+        return { ok: false, error: "\u8282\u70B9\u672A\u8FDE\u63A5\u6216\u7F3A\u5C11\u8BBF\u95EE\u4EE4\u724C\u3002" };
+      }
+      if (!allowsRemoteWebLogin(node.endpoint)) {
+        return { ok: false, errorCode: "INSECURE_TRANSPORT", error: TT_INSECURE_TRANSPORT_ERROR };
+      }
+      try {
+        const res = await client.exportPairing(
+          { name: node.name, endpoint: node.endpoint },
+          host.getSignal()
+        );
+        return {
+          ok: true,
+          id: node.id,
+          pairingUri: res.pairingUri,
+          hasCaPem: Boolean(res.hasCaPem),
+          ...res.loopbackOnly !== void 0 ? { loopbackOnly: Boolean(res.loopbackOnly) } : {}
+        };
+      } catch (error) {
+        if (error instanceof ExternalBridgeError && error.status === 404) {
+          return {
+            ok: false,
+            errorCode: "NODE_UPGRADE_REQUIRED",
+            error: "\u76EE\u6807\u8282\u70B9\u7248\u672C\u504F\u65E7\uFF0C\u6682\u4E0D\u652F\u6301\u5728\u7EBF\u5BFC\u51FA\u914D\u5BF9\u4E32\uFF0C\u8BF7\u5148\u66F4\u65B0\u8BE5\u8282\u70B9\u3002"
+          };
+        }
+        return {
+          ok: false,
+          error: describeClientError(error, "\u5BFC\u51FA\u914D\u5BF9\u4E32\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002")
+        };
+      }
     },
     async testAcpNode(idOrDraft) {
       if (typeof idOrDraft === "string") {
@@ -23777,6 +25766,7 @@ function createTtConsoleClient(options) {
         );
       }
     },
+    supportsQuotaRefresh,
     async refreshAcpQuota() {
       const activeAuth = host.getActiveAuth();
       if (!activeAuth || host.isOffline()) {
@@ -23791,6 +25781,9 @@ function createTtConsoleClient(options) {
       if (quotaInFlight && quotaInFlight.auth === activeAuth && quotaInFlight.epoch === epoch) {
         return quotaInFlight.promise;
       }
+      if (!supportsQuotaRefresh()) {
+        return { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA2 };
+      }
       host.onQuotaRefreshAttempt?.(activeAuth.nodeId);
       const seq = ++quotaSeq;
       const stale = { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA2 };
@@ -23803,6 +25796,10 @@ function createTtConsoleClient(options) {
           return { ...merged, activeNodeId: activeAuth.nodeId };
         } catch (error) {
           if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
+          if (error instanceof ExternalBridgeError && error.status === 403 && error.serverCode === "embedded_host_forbidden") {
+            quotaForbidden.add(configKey(activeAuth));
+            return stale;
+          }
           return {
             ok: false,
             refreshed: false,
@@ -24110,11 +26107,11 @@ function describeError(error, fallback, options = {}) {
       case "invalid_response":
         return "\u8282\u70B9\u54CD\u5E94\u683C\u5F0F\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u5347\u7EA7 remote-node \u540E\u91CD\u8BD5";
       case "busy":
-        return "\u8282\u70B9\u6B63\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
+        return error.serverCode === "cannot_revoke_last_admin" ? "\u4E0D\u80FD\u540A\u9500\u6700\u540E\u4E00\u4E2A\u7BA1\u7406\u5458\u8BBE\u5907" : "\u8282\u70B9\u6B63\u5FD9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
       case "server_error":
         return "\u8282\u70B9\u670D\u52A1\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
       case "forbidden":
-        return "\u8282\u70B9\u62D2\u7EDD\u8BBF\u95EE\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u4E0E\u8282\u70B9\u914D\u7F6E";
+        return error.serverCode === "admin_required" ? "\u5F53\u524D\u8BBE\u5907\u4E3A\u666E\u901A\u6210\u5458\uFF0C\u4EC5\u9996\u4E2A\u7BA1\u7406\u5458\u8BBE\u5907\u53EF\u6267\u884C\u6B64\u8282\u70B9\u7BA1\u7406\u64CD\u4F5C" : "\u8282\u70B9\u62D2\u7EDD\u8BBF\u95EE\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u4E0E\u8282\u70B9\u914D\u7F6E";
       case "aborted":
         return "\u64CD\u4F5C\u5DF2\u53D6\u6D88";
       default:
@@ -24131,6 +26128,31 @@ function describeError(error, fallback, options = {}) {
     if (/[\u4e00-\u9fff]/.test(error.message)) return error.message;
   }
   return fallback;
+}
+function formatBlockedPromptSyncMessage(result) {
+  switch (result.reason) {
+    case "validation_error": {
+      const detail = result.message?.trim();
+      if (detail) {
+        return "\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u672A\u901A\u8FC7\u8282\u70B9\u6821\u9A8C\uFF08" + detail + "\uFF09\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u4FEE\u6539\u540E\u91CD\u8BD5";
+      }
+      if (result.serverCode === "AGENTS_MD_TOO_LARGE") {
+        return "\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u8D85\u51FA\u5927\u5C0F\u4E0A\u9650\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u7CBE\u7B80\u540E\u91CD\u8BD5";
+      }
+      return "\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u672A\u901A\u8FC7\u8282\u70B9\u6821\u9A8C\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u68C0\u67E5\u914D\u7F6E\u540E\u91CD\u8BD5";
+    }
+    case "busy":
+      return "\u8282\u70B9\u6B63\u5FD9\uFF0C\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u5C1A\u672A\u540C\u6B65\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
+    case "conflict":
+      return "\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u7248\u672C\u51B2\u7A81\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u6216\u7A0D\u540E\u91CD\u8BD5";
+    case "timeout":
+      return "\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u540C\u6B65\u8D85\u65F6\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
+    case "offline":
+    case "network":
+      return "\u8282\u70B9\u79BB\u7EBF\u6216\u8FDE\u63A5\u5F02\u5E38\uFF0C\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u5C1A\u672A\u540C\u6B65\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u6062\u590D\u8FDE\u63A5\u540E\u91CD\u8BD5";
+    default:
+      return "\u63D0\u793A\u8BCD\u7F16\u6392\u914D\u7F6E\u5C1A\u672A\u540C\u6B65\u5230\u8282\u70B9\uFF0C\u5DF2\u963B\u6B62\u6309\u65E7\u89C4\u5219\u751F\u6210\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
+  }
 }
 function describeProbeReason(reason) {
   switch (reason) {
@@ -24222,6 +26244,13 @@ async function start(options, win, doc, release) {
   const inFlightTurns = /* @__PURE__ */ new Map();
   let pendingGesture = null;
   let signedTurnActive = false;
+  let promptSyncBlockedError = false;
+  let unreconciledTurnPending = false;
+  let backgroundedDuringTurnOrWork = false;
+  let lastSignedTurnSeq = 0;
+  let endedSignedTurnSeq = 0;
+  let turnReconcileInFlight = false;
+  let lastTurnResumeRefreshAt = 0;
   let pendingRouteDirty = false;
   let retryTimer;
   let offlineReconnectTimer;
@@ -24247,11 +26276,15 @@ async function start(options, win, doc, release) {
   let turnErrorBaselineGeneration = "";
   let lastSeenTurnErrorSeq = 0;
   let cachedContextUsage = null;
+  let cachedContextBreakdown = null;
   let cachedCacheFreshness = null;
   let cachedSessionId = null;
   let cachedSessionTurnCount = 0;
+  let cachedSessionRefreshHint = null;
   let cachedKeepAlivePendingOnce = false;
+  let cachedNodePromptProfile = null;
   let cachedQuota = null;
+  let cachedQuotaFromServer = false;
   let cachedAccountLabel = "";
   let cachedAuthenticated = false;
   let cachedAuthState = "unauthenticated";
@@ -24260,6 +26293,7 @@ async function start(options, win, doc, release) {
   let quotaRefreshing = false, quotaSeq = 0;
   let lastQuotaCooldownNotifyAt = 0;
   const pendingQuotaAttempts = /* @__PURE__ */ new Map();
+  const lastRecordedQuotaFetchedAtByNode = /* @__PURE__ */ new Map();
   let restoreConsoleTabOnInspectorClose = null;
   const toolPromptSyncState = createToolPromptMacroSyncState();
   const cleanup = [];
@@ -24473,6 +26507,11 @@ async function start(options, win, doc, release) {
       if (!parsed || parsed.v !== 1 || !parsed.nodes || typeof parsed.nodes !== "object" || Array.isArray(parsed.nodes)) {
         return attempts;
       }
+      for (const [nodeId, value] of Object.entries(parsed.lastQuotaFetchedAt ?? {})) {
+        if (typeof value === "number" && Number.isFinite(value) && !lastRecordedQuotaFetchedAtByNode.has(nodeId)) {
+          lastRecordedQuotaFetchedAtByNode.set(nodeId, value);
+        }
+      }
       for (const [nodeId, value] of Object.entries(parsed.nodes)) {
         if (nodeId.trim() && typeof value === "number" && active2(value)) {
           attempts.set(nodeId, Math.max(attempts.get(nodeId) ?? 0, value));
@@ -24485,19 +26524,31 @@ async function start(options, win, doc, release) {
   function persistQuotaAutoAttempts(ts, clearedNodeId) {
     const attempts = mergedQuotaAutoAttempts(ts);
     if (!storage) return;
-    if (clearedNodeId) attempts.delete(clearedNodeId);
+    if (clearedNodeId) {
+      attempts.delete(clearedNodeId);
+      lastRecordedQuotaFetchedAtByNode.delete(clearedNodeId);
+    }
     try {
       const entries = Array.from(attempts);
-      if (entries.length === 0) {
+      if (entries.length === 0 && !lastRecordedQuotaFetchedAtByNode.size) {
         storage.removeItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
       } else {
         entries.sort((a, b) => b[1] - a[1]);
         const nodes = Object.fromEntries(entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES));
-        storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
+        storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({
+          v: 1,
+          nodes,
+          lastQuotaFetchedAt: Object.fromEntries(lastRecordedQuotaFetchedAtByNode)
+        }));
       }
       pendingQuotaAttempts.clear();
     } catch {
     }
+  }
+  function rememberQuotaSnapshot(nodeId, fetchedAt) {
+    if (lastRecordedQuotaFetchedAtByNode.get(nodeId) === fetchedAt) return;
+    lastRecordedQuotaFetchedAtByNode.set(nodeId, fetchedAt);
+    persistQuotaAutoAttempts(now());
   }
   function recordQuotaAutoAttempt(nodeId, ts = now()) {
     if (!nodeId || !Number.isFinite(ts) || ts <= 0) return;
@@ -24507,28 +26558,32 @@ async function start(options, win, doc, release) {
   function clearQuotaAutoCooldown(nodeId) {
     if (!nodeId) return;
     pendingQuotaAttempts.delete(nodeId);
+    lastRecordedQuotaFetchedAtByNode.delete(nodeId);
     persistQuotaAutoAttempts(now(), nodeId);
   }
   function isQuotaAutoRefreshInCooldown(nodeId) {
     return mergedQuotaAutoAttempts(now()).has(nodeId);
   }
-  function applyAccount(patch) {
+  function applyAccount(patch, opts = {}) {
     const prevAuthState = cachedAuthState;
     const prevAccountLabel = cachedAccountLabel;
     const reauthenticated = prevAuthState === "unauthenticated" && patch.authenticated;
     const switched = patch.accountLabel && prevAccountLabel && patch.accountLabel !== prevAccountLabel;
     const signedOut = cachedAuthenticated && patch.authState === "unauthenticated";
+    const activeNodeIdForQuota = auth?.nodeId ?? binding.activeNodeId;
     if ((reauthenticated || switched || signedOut) && (!patch.quota?.available || patch.quota.error)) {
-      const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
-      if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
+      if (activeNodeIdForQuota) clearQuotaAutoCooldown(activeNodeIdForQuota);
     }
     if (patch.reset) {
       advanceAccountEpoch();
+      cachedContextBreakdown = null;
+      cachedSessionRefreshHint = null;
       if (!patch.authenticated && patch.authState === "unauthenticated") {
         modelSeq++;
         view.models = [];
         view.selectedModel = "";
         view.loading = false;
+        cachedContextUsage = null;
         statusBar?.closeModelMenu();
       }
     } else if (patch.authenticated || patch.quota?.available && !patch.quota.error) {
@@ -24539,6 +26594,14 @@ async function start(options, win, doc, release) {
     cachedAuthenticated = patch.authenticated;
     cachedAuthState = patch.authState;
     cachedQuota = patch.quota;
+    if (opts.source === "status") {
+      cachedQuotaFromServer = patch.quotaFromServer === true;
+    } else {
+      cachedQuotaFromServer = false;
+      if (activeNodeIdForQuota && patch.quotaFromServer === true && patch.quota?.available && !patch.quota.error && typeof patch.quota.fetchedAt === "number" && Number.isFinite(patch.quota.fetchedAt)) {
+        rememberQuotaSnapshot(activeNodeIdForQuota, patch.quota.fetchedAt);
+      }
+    }
     if (cachedAuthState !== "unknown") {
       unknownAuthRetries = 0;
       clearUnknownAuthRetryTimer();
@@ -24552,15 +26615,26 @@ async function start(options, win, doc, release) {
     modelSeq++;
     view.loading = false;
     signedTurnActive = false;
+    promptSyncBlockedError = false;
+    unreconciledTurnPending = false;
+    backgroundedDuringTurnOrWork = false;
+    lastSignedTurnSeq = 0;
+    endedSignedTurnSeq = 0;
+    turnReconcileInFlight = false;
+    lastTurnResumeRefreshAt = 0;
     activeRuntimeGeneration = "";
     turnErrorBaselineGeneration = "";
     lastSeenTurnErrorSeq = 0;
     cachedContextUsage = null;
+    cachedContextBreakdown = null;
     cachedCacheFreshness = null;
     cachedSessionId = null;
     cachedSessionTurnCount = 0;
+    cachedSessionRefreshHint = null;
     cachedKeepAlivePendingOnce = false;
+    cachedNodePromptProfile = null;
     cachedQuota = null;
+    cachedQuotaFromServer = false;
     cachedAccountLabel = "";
     cachedAuthenticated = false;
     cachedAuthState = "unauthenticated";
@@ -24680,6 +26754,7 @@ async function start(options, win, doc, release) {
     resetOfflineReconnect();
     clearOnlineHealthTimer();
     clearHostRecoveryTimer();
+    lastRecordedQuotaFetchedAtByNode.delete(candidate.nodeId);
     resetNodeRuntimeCaches();
     invalidateTurnGate();
     view.error = "\u8282\u70B9\u6388\u6743\u5DF2\u5931\u6548\uFF0C\u8BF7\u6253\u5F00\u63A7\u5236\u53F0\u300C\u9AD8\u7EA7\u8BBE\u7F6E\u300D\u91CD\u65B0\u7C98\u8D34\u914D\u5BF9\u4E32\u66F4\u65B0\u8282\u70B9";
@@ -24737,6 +26812,7 @@ async function start(options, win, doc, release) {
       auth = null;
       view.authorized = false;
       view.credentialState = "missing";
+      promptSyncBlockedError = false;
       view.error = "\u672C\u673A\u7F3A\u5C11\u8BE5\u8282\u70B9\u7684\u8BBF\u95EE\u4EE4\u724C\uFF0C\u8BF7\u6253\u5F00\u63A7\u5236\u53F0\u300C\u9AD8\u7EA7\u8BBE\u7F6E\u300D\u91CD\u65B0\u7C98\u8D34\u914D\u5BF9\u4E32\u66F4\u65B0\u8282\u70B9";
       return false;
     }
@@ -24754,6 +26830,7 @@ async function start(options, win, doc, release) {
       auth = null;
       view.authorized = false;
       view.credentialState = "unauthorized";
+      promptSyncBlockedError = false;
       view.error = "\u8282\u70B9\u6388\u6743\u5DF2\u5931\u6548\uFF0C\u8BF7\u6253\u5F00\u63A7\u5236\u53F0\u300C\u9AD8\u7EA7\u8BBE\u7F6E\u300D\u91CD\u65B0\u7C98\u8D34\u914D\u5BF9\u4E32\u66F4\u65B0\u8282\u70B9";
       return false;
     }
@@ -24761,6 +26838,7 @@ async function start(options, win, doc, release) {
       auth = null;
       view.authorized = false;
       view.credentialState = "unauthorized";
+      promptSyncBlockedError = false;
       view.error = "\u8282\u70B9\u6388\u6743\u5DF2\u5931\u6548\uFF0C\u8BF7\u6253\u5F00\u63A7\u5236\u53F0\u300C\u9AD8\u7EA7\u8BBE\u7F6E\u300D\u91CD\u65B0\u7C98\u8D34\u914D\u5BF9\u4E32\u66F4\u65B0\u8282\u70B9";
       return false;
     }
@@ -24855,6 +26933,7 @@ async function start(options, win, doc, release) {
   }
   function report(error, fallback, reportOptions = {}) {
     if (disposed) return;
+    promptSyncBlockedError = reportOptions.promptSyncBlocked === true;
     clearRetryTimer();
     const scope = reportOptions.scope ?? (reportOptions.addPair ? "dialog" : "global");
     if (error instanceof ExternalBridgeError && error.kind === "rate_limited" && error.retryAfterSec && error.retryAfterSec > 0) {
@@ -25050,7 +27129,8 @@ async function start(options, win, doc, release) {
     const prefSnap = preferences.getSnapshot();
     statusBar.setSessionPolicy(prefSnap.preferences.acpSessionPolicy);
     statusBar.setAutoRefreshStatus?.(prefSnap.preferences.acpAutoRefresh, cachedSessionTurnCount);
-    statusBar.setContextUsage(cachedContextUsage, null);
+    statusBar.setContextUsage(cachedContextUsage, cachedContextBreakdown);
+    statusBar.setSessionRefreshHint?.(cachedSessionRefreshHint);
     statusBar.setCacheFreshness(cachedCacheFreshness, now());
     statusBar.setQuotaState(cachedQuota, {
       loading: quotaRefreshing,
@@ -25095,6 +27175,7 @@ async function start(options, win, doc, release) {
       acpAutoRefresh: prefSnap.preferences.acpAutoRefresh,
       acpKeepAlive: prefSnap.preferences.acpKeepAlive,
       keepAlivePendingOnce: cachedKeepAlivePendingOnce,
+      nodePromptProfile: cachedNodePromptProfile,
       keepAliveChatKey: view.chatKey,
       sessionTurnCount: cachedSessionTurnCount,
       activeNodeId: activeNode?.id ?? "",
@@ -25252,6 +27333,7 @@ async function start(options, win, doc, release) {
   function triggerPostTurnSync() {
     if (!signedTurnActive) return;
     signedTurnActive = false;
+    endedSignedTurnSeq = lastSignedTurnSeq;
     const a = authorized();
     const node = findActiveNode();
     if (!a || !node || view.route !== "bridge") return;
@@ -25397,12 +27479,33 @@ async function start(options, win, doc, release) {
     }
     try {
       if (consoleClient.hasPendingConfigSync()) {
-        await withDeadline(
-          PRE_SEND_CONFIG_SYNC_TIMEOUT_MS,
-          signal,
-          () => consoleClient.syncConfigIfDirty({ timeoutMs: PRE_SEND_CONFIG_SYNC_TIMEOUT_MS, silent: true })
-        ).catch(() => false);
+        let syncResult;
+        try {
+          syncResult = await withDeadline(
+            PRE_SEND_CONFIG_SYNC_TIMEOUT_MS,
+            signal,
+            () => consoleClient.syncConfigIfDirtyDetailed({
+              timeoutMs: PRE_SEND_CONFIG_SYNC_TIMEOUT_MS,
+              silent: true,
+              forceAttempt: true
+            })
+          );
+        } catch (syncError) {
+          const isTimeout = syncError instanceof ExternalBridgeError && syncError.kind === "timeout";
+          const isAborted = syncError instanceof ExternalBridgeError && syncError.kind === "aborted";
+          syncResult = {
+            ok: false,
+            reason: isTimeout ? "timeout" : isAborted ? "other" : "network",
+            promptLayersDirty: consoleClient.hasPendingPromptLayersSync()
+          };
+        }
         if (disposed || !canAttachTurnTicket(data, t)) return;
+        if (!syncResult.ok && (syncResult.promptLayersDirty || consoleClient.hasPendingPromptLayersSync())) {
+          const message = formatBlockedPromptSyncMessage(syncResult);
+          notify(message);
+          report(null, message, { promptSyncBlocked: true });
+          return;
+        }
       }
       const record3 = data;
       let liveCtx;
@@ -25457,6 +27560,7 @@ async function start(options, win, doc, release) {
       if (view.offline) {
         view.offline = false;
         view.error = "";
+        promptSyncBlockedError = false;
         render();
       }
       let headersYaml = mergeCustomIncludeHeadersYaml(
@@ -25472,6 +27576,14 @@ async function start(options, win, doc, release) {
       record3.custom_include_headers = headersYaml;
       record3.custom_prompt_post_processing = "";
       signedTurnActive = true;
+      lastSignedTurnSeq += 1;
+      unreconciledTurnPending = true;
+      lastTurnResumeRefreshAt = 0;
+      if (promptSyncBlockedError) {
+        promptSyncBlockedError = false;
+        view.error = "";
+        render();
+      }
     } catch (error) {
       if (!disposed && current(t)) {
         if (error instanceof ExternalBridgeError) {
@@ -25542,7 +27654,10 @@ async function start(options, win, doc, release) {
       }
       const wasOffline = view.offline;
       view.offline = false;
-      if (wasOffline) view.error = "";
+      if (wasOffline) {
+        view.error = "";
+        promptSyncBlockedError = false;
+      }
       view.busy = status.busy;
       view.credentialState = "valid";
       if (before === modelSeq) view.selectedModel = status.selectedModel;
@@ -25559,6 +27674,8 @@ async function start(options, win, doc, release) {
       }
       cachedSessionId = status.acpSessionId ?? null;
       if (status.contextUsage !== void 0) cachedContextUsage = status.contextUsage;
+      cachedContextBreakdown = cachedContextUsage ? status.contextBreakdown ?? null : null;
+      cachedSessionRefreshHint = status.sessionRefreshHint ?? null;
       if (status.cacheFreshness !== void 0) cachedCacheFreshness = status.cacheFreshness;
       if (typeof status.sessionTurnCount === "number" && Number.isFinite(status.sessionTurnCount)) {
         cachedSessionTurnCount = Math.max(0, Math.trunc(status.sessionTurnCount));
@@ -25566,13 +27683,20 @@ async function start(options, win, doc, release) {
       if (typeof status.keepAlivePendingOnce === "boolean") {
         cachedKeepAlivePendingOnce = status.keepAlivePendingOnce;
       }
+      if ("nodePromptProfile" in status) {
+        cachedNodePromptProfile = status.nodePromptProfile ?? null;
+      }
       const mergedAccount = mergeTtAccount({
         accountLabel: cachedAccountLabel,
         authenticated: cachedAuthenticated,
         authState: cachedAuthState,
         quota: cachedQuota
       }, status);
-      applyAccount(mergedAccount);
+      applyAccount(mergedAccount, { source: "status" });
+      if (cachedQuotaFromServer && isQuotaAutoRefreshInCooldown(a.nodeId) && cachedQuota?.available && !cachedQuota.error && typeof cachedQuota.fetchedAt === "number" && Number.isFinite(cachedQuota.fetchedAt)) {
+        rememberQuotaSnapshot(a.nodeId, cachedQuota.fetchedAt);
+        cachedQuotaFromServer = false;
+      }
       consoleClient.noteQuotaSnapshot(mergedAccount.quota);
       if (cachedAuthState === "unknown" && !cachedAuthenticated) {
         scheduleUnknownAuthRetry(a.nodeId, accountEpoch);
@@ -25581,6 +27705,10 @@ async function start(options, win, doc, release) {
       ensureHostOnlineStatus();
       render();
       reconcileLastTurnError(status, a);
+      if (!signedTurnActive && endedSignedTurnSeq >= lastSignedTurnSeq && inFlightTurns.size === 0 && !status.busy) {
+        unreconciledTurnPending = false;
+        backgroundedDuringTurnOrWork = false;
+      }
       if (consoleClient.hasPendingConfigSync()) {
         void consoleClient.syncConfigIfDirty({ silent: true });
       }
@@ -25611,6 +27739,7 @@ async function start(options, win, doc, release) {
           clearRetryTimer();
           view.credentialState = "acp_auth_required";
           view.offline = false;
+          promptSyncBlockedError = false;
           view.error = describeError(error, "\u8282\u70B9\u9700\u8981\u767B\u5F55 ACP");
           render();
           return false;
@@ -25646,7 +27775,10 @@ async function start(options, win, doc, release) {
       if (auth !== a || seq !== modelSeq || view.route !== "bridge") return;
       view.models = result2.ok && result2.available ? result2.models : [];
       view.selectedModel = result2.selectedModel;
-      if (!view.models.length) view.error = "\u6A21\u578B\u5217\u8868\u6682\u4E0D\u53EF\u7528";
+      if (!view.models.length) {
+        promptSyncBlockedError = false;
+        view.error = "\u6A21\u578B\u5217\u8868\u6682\u4E0D\u53EF\u7528";
+      }
     } catch (error) {
       if (auth === a && seq === modelSeq && view.route === "bridge") {
         if (error instanceof ExternalBridgeError && error.kind === "acp_auth_required") {
@@ -25681,6 +27813,7 @@ async function start(options, win, doc, release) {
     const seq = ++modelSeq;
     ++statusSeq;
     view.error = "";
+    promptSyncBlockedError = false;
     view.loading = true;
     render();
     try {
@@ -25688,6 +27821,7 @@ async function start(options, win, doc, release) {
       if (auth !== a || seq !== modelSeq) return;
       view.selectedModel = result2.selectedModel;
       if (isModelRejected(result2)) {
+        promptSyncBlockedError = false;
         view.error = "\u6A21\u578B\u5207\u6362\u88AB\u62D2\u7EDD\uFF0C\u5DF2\u4FDD\u7559\u670D\u52A1\u7AEF\u5B9E\u9645\u6A21\u578B";
         notify(view.error);
       }
@@ -25734,6 +27868,8 @@ async function start(options, win, doc, release) {
     sessionEpoch++;
     invalidateTurnGate();
     resetFreshSessionUi();
+    cachedContextBreakdown = null;
+    cachedSessionRefreshHint = null;
     syncRouteState();
     if (disposed) return;
     render();
@@ -25777,11 +27913,14 @@ async function start(options, win, doc, release) {
     const chat2 = chatEpoch;
     const valid = () => !disposed && sessionEpoch === session && bindingOpSeq === opSeq && routeEpoch === route && chatEpoch === chat2;
     view.error = "";
+    promptSyncBlockedError = false;
     try {
       const result2 = await a.client.freshSession(key, explicitModel || view.selectedModel || void 0, signal);
       if (!valid() || auth !== a) return false;
       if (result2.ok && result2.reset && result2.chatKey === key) {
         cachedContextUsage = null;
+        cachedContextBreakdown = null;
+        cachedSessionRefreshHint = null;
         cachedCacheFreshness = null;
         cachedSessionId = null;
         cachedSessionTurnCount = 0;
@@ -25855,6 +27994,7 @@ async function start(options, win, doc, release) {
     resetFreshSessionUi();
     view.working = true;
     view.error = "";
+    promptSyncBlockedError = false;
     view.errorScope = "global";
     view.authorized = false;
     view.owned = false;
@@ -25887,6 +28027,7 @@ async function start(options, win, doc, release) {
         if (!disposed) {
           view.working = false;
           syncRouteState();
+          consoleModal?.invalidateNodes();
           render();
         } else {
           view.working = false;
@@ -25904,6 +28045,7 @@ async function start(options, win, doc, release) {
     }
   }
   function applyReconcileStatus(status) {
+    promptSyncBlockedError = false;
     recoveryStageOverride = status === "recovery_required";
     const node = findActiveNode();
     const token = node ? readNodeToken(node.id, storage) : null;
@@ -26067,6 +28209,35 @@ async function start(options, win, doc, release) {
       syncConnectionTimers();
     }
   }
+  function shouldReconcileTurnOnResume() {
+    if (disposed || view.working || turnReconcileInFlight) return false;
+    if (isDocumentHidden()) return false;
+    if (view.route !== "bridge" || view.stage !== "BOUND" || !view.owned) return false;
+    if (view.credentialState !== "valid") return false;
+    if (!authorized()) return false;
+    return unreconciledTurnPending || backgroundedDuringTurnOrWork || inFlightTurns.size > 0;
+  }
+  async function maybeReconcileTurnOnResume() {
+    if (!shouldReconcileTurnOnResume()) return false;
+    const ts = now();
+    if (lastTurnResumeRefreshAt > 0 && ts - lastTurnResumeRefreshAt < FOCUS_LOOPBACK_PROBE_COOLDOWN_MS) {
+      return false;
+    }
+    turnReconcileInFlight = true;
+    lastTurnResumeRefreshAt = ts;
+    const capturedSignedSeq = lastSignedTurnSeq;
+    try {
+      const ok = await refreshStatus();
+      if (ok && !disposed && !view.busy && !host.isGenerating() && inFlightTurns.size === 0 && lastSignedTurnSeq === capturedSignedSeq) {
+        unreconciledTurnPending = false;
+        backgroundedDuringTurnOrWork = false;
+        signedTurnActive = false;
+      }
+      return ok;
+    } finally {
+      turnReconcileInFlight = false;
+    }
+  }
   async function maybeRecoverDisconnectedHost(recoveryOptions = {}) {
     if (disposed || view.working || syncingHostOnlineStatus || hostRecoveryInFlight) return false;
     if (isDocumentHidden()) return false;
@@ -26128,6 +28299,7 @@ async function start(options, win, doc, release) {
       }
       offlineReconnectAttempt = 0;
       view.error = "";
+      promptSyncBlockedError = false;
       render();
       void refreshQuotaSilently(false);
       await Promise.all([syncChat(), refreshModels()]);
@@ -26140,6 +28312,7 @@ async function start(options, win, doc, release) {
   async function refresh() {
     if (disposed || view.working) return;
     view.error = "";
+    promptSyncBlockedError = false;
     clearRetryTimer();
     clearOfflineReconnectTimer();
     syncRouteState();
@@ -26400,6 +28573,7 @@ async function start(options, win, doc, release) {
     let success = false;
     await transaction(async () => {
       const result2 = await binding.deleteNode(nodeId);
+      consoleClient.clearNodeChatDisabledToolPrompts({ nodeId, instanceId: target.instanceId });
       if (disposed) return;
       consoleModal?.invalidatePromptLayers();
       delete view.nodeTests[nodeId];
@@ -26410,6 +28584,7 @@ async function start(options, win, doc, release) {
         clearRuntimeAuth();
         view.credentialState = "missing";
         view.error = "";
+        promptSyncBlockedError = false;
       } else if (auth?.nodeId === nodeId) {
         const nextNode = result2.store.nodes.find((n) => n.id === result2.activeNodeId);
         if (nextNode) authorizeFromStorage(nextNode);
@@ -26442,6 +28617,7 @@ async function start(options, win, doc, release) {
     }
     view.switchingToBridge = true;
     view.error = "";
+    promptSyncBlockedError = false;
     render();
     let success = false;
     try {
@@ -26489,6 +28665,7 @@ async function start(options, win, doc, release) {
     if (view.nodeTestPending[nodeId]) return null;
     clearRetryTimer();
     view.error = "";
+    promptSyncBlockedError = false;
     view.nodeTestPending = { ...view.nodeTestPending, [nodeId]: true };
     render();
     try {
@@ -26693,16 +28870,26 @@ async function start(options, win, doc, release) {
   async function refreshQuotaSilently(force = false) {
     if (disposed || quotaRefreshing) return;
     const a = authorized();
-    if (!a || view.route !== "bridge" || view.offline || view.credentialState !== "valid" || view.health?.capabilities?.ttConsole !== true || !allowsRemoteWebLogin(a.endpoint)) {
+    if (!a || view.route !== "bridge" || view.offline || view.credentialState !== "valid" || view.health?.capabilities?.ttConsole !== true || consoleClient.supportsQuotaRefresh?.() === false || !allowsRemoteWebLogin(a.endpoint)) {
       return;
     }
     if (!force) {
       if (cachedAuthState === "unauthenticated" && !cachedAuthenticated) return;
-      if (isQuotaAutoRefreshInCooldown(a.nodeId)) return;
-      if (cachedQuota?.available && !cachedQuota.error) {
+      const serverFetchedAt = cachedQuotaFromServer && cachedQuota?.available && !cachedQuota.error && typeof cachedQuota.fetchedAt === "number" && Number.isFinite(cachedQuota.fetchedAt) ? cachedQuota.fetchedAt : null;
+      if (isQuotaAutoRefreshInCooldown(a.nodeId)) {
+        if (serverFetchedAt !== null) {
+          rememberQuotaSnapshot(a.nodeId, serverFetchedAt);
+          cachedQuotaFromServer = false;
+        }
+        return;
+      }
+      if (serverFetchedAt !== null && lastRecordedQuotaFetchedAtByNode.get(a.nodeId) !== serverFetchedAt) {
+        lastRecordedQuotaFetchedAtByNode.set(a.nodeId, serverFetchedAt);
+        cachedQuotaFromServer = false;
         recordQuotaAutoAttempt(a.nodeId);
         return;
       }
+      cachedQuotaFromServer = false;
     }
     recordQuotaAutoAttempt(a.nodeId);
     const request = ++quotaSeq;
@@ -26725,6 +28912,10 @@ async function start(options, win, doc, release) {
     const a = authorized();
     if (!a || view.offline) {
       notify("\u5F53\u524D\u672A\u8FDE\u63A5\u53EF\u7528\u8282\u70B9\uFF0C\u65E0\u6CD5\u83B7\u53D6\u5B98\u65B9\u989D\u5EA6");
+      return;
+    }
+    if (consoleClient.supportsQuotaRefresh?.() === false) {
+      notify("\u8BF7\u5728 ST \u5BBF\u4E3B\u7AEF\u5237\u65B0\u989D\u5EA6\u3002");
       return;
     }
     const request = ++quotaSeq;
@@ -26807,6 +28998,63 @@ async function start(options, win, doc, release) {
       getNodes: () => binding.nodes,
       getActiveNodeId: () => binding.activeNodeId,
       isOffline: () => view.offline,
+      async resetPairing(node, client) {
+        const security = classifyEndpointSecurity(node.endpoint);
+        if (!security.ok || !allowsRemoteWebLogin(node.endpoint) || host.isGenerating()) return { ok: false };
+        let ok = false;
+        let error = "\u91CD\u7F6E\u914D\u5BF9\u4E32\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u8FDE\u63A5\u548C\u7BA1\u7406\u5458\u6743\u9650\u3002";
+        await transaction(async () => {
+          const previous = binding.activeNodeId;
+          const tx = await client.preparePairingReset(signal);
+          const next = new TtNodeClient({ endpoint: node.endpoint, clientId: clientId(), fetchImpl, uiToken: tx.nextUiToken });
+          const committed = await binding.updateNodeCredentials(node.id, {
+            pairing: {
+              ...node,
+              secret: tx.operationId,
+              securityCategory: security.category,
+              requiresInsecureConfirm: false,
+              hasCaPem: !!node.hasCaPem
+            },
+            pairResult: { instanceId: node.instanceId, clientId: clientId(), uiToken: tx.nextUiToken, v1ApiKey: tx.nextDeviceKey },
+            note: node.note,
+            signal,
+            async commitReset() {
+              try {
+                await client.commitPairingReset(tx.operationId);
+              } catch (err) {
+                if (err instanceof ExternalBridgeError && err.status && err.status >= 400) throw err;
+                try {
+                  await next.getAuthStatus();
+                } catch {
+                  try {
+                    await next.commitPairingReset(tx.operationId);
+                  } catch {
+                    return "unknown";
+                  }
+                }
+              }
+              return "confirmed";
+            }
+          }, { activate: true });
+          ok = true;
+          authorizeNode(committed.node, tx.nextUiToken, "valid");
+          view.offline = false;
+          if (previous && previous !== node.id) {
+            await binding.switchNode(previous);
+            const original = binding.nodes.find((n) => n.id === previous);
+            const token = readNodeToken(previous, storage);
+            if (original && token) authorizeNode(original, token.uiToken, "valid");
+          }
+        }, { onError: (err) => {
+          if (err instanceof ExternalBridgeError && err.status === 409) error = "\u8282\u70B9\u5FD9\u6216\u4E0D\u652F\u6301\u5728\u7EBF\u91CD\u7F6E\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+          if (err instanceof TtBindingError && err.code === "RECOVERY_REQUIRED") {
+            error = "\u6682\u65F6\u65E0\u6CD5\u786E\u8BA4\u91CD\u7F6E\u7ED3\u679C\uFF0C\u8BF7\u5728\u7F51\u7EDC\u6062\u590D\u540E\u91CD\u65B0\u8FDE\u63A5\u3002";
+          }
+        } });
+        return ok ? { ok: true } : { ok: false, error };
+      },
+      supportsQuotaRefresh: () => view.health?.capabilities?.quotaRefresh !== false,
+      supportsHostLanAccess: () => view.health?.capabilities?.hostLanAccess === true && view.health.instanceId === findActiveNode()?.instanceId && !!authorized(),
       supportsUsageDelta: () => view.health?.capabilities?.usageDelta === true,
       isBusy: () => view.busy || host.isGenerating(),
       isExternalRoute: () => view.externalMode,
@@ -26864,7 +29112,7 @@ async function start(options, win, doc, release) {
         return ok ? { ok: true } : { ok: false, message: view.error || "\u6362\u65B0\u4F1A\u8BDD\u5931\u8D25" };
       },
       onAccountOrQuotaUpdated: (patch) => {
-        applyAccount(patch);
+        applyAccount(patch, { source: "console" });
         render();
       },
       onQuotaRefreshAttempt: (nodeId) => {
@@ -26898,11 +29146,14 @@ async function start(options, win, doc, release) {
       reconnectRequiresWebLogin: true,
       localNode: false,
       engineModeSwitch: false,
-      lanAccess: false,
-      pairingExport: false,
+      get lanAccess() {
+        return consoleClient.supportsHostLanAccess();
+      },
+      pairingExport: true,
       customCertificate: false,
       nodeSaveMode: "save-and-activate"
     },
+    lanAccessNode: () => binding.activeNodeId,
     showCaPemWebViewHint: true,
     storageKeyPrefix: "tt:",
     storage: storage ?? void 0,
@@ -26948,6 +29199,9 @@ async function start(options, win, doc, release) {
     onAuthLogout: () => {
       view.models = [];
       view.selectedModel = "";
+      cachedContextUsage = null;
+      cachedContextBreakdown = null;
+      cachedSessionRefreshHint = null;
       render();
     },
     onNodeActivated: () => {
@@ -27070,6 +29324,12 @@ async function start(options, win, doc, release) {
     clearPostTurnRouteTimer();
     pendingGesture = null;
     signedTurnActive = false;
+    unreconciledTurnPending = false;
+    backgroundedDuringTurnOrWork = false;
+    lastSignedTurnSeq = 0;
+    endedSignedTurnSeq = 0;
+    turnReconcileInFlight = false;
+    lastTurnResumeRefreshAt = 0;
     activeQuietDepth = 0;
     routeEpoch++;
     bindingOpSeq++;
@@ -27127,6 +29387,12 @@ async function start(options, win, doc, release) {
     const pending = refreshSecretsAndRoute();
     if (canAttemptOfflineReconnect(false)) {
       void probeOfflineRecovery({ resetBackoff: true });
+    } else if (shouldReconcileTurnOnResume()) {
+      void maybeReconcileTurnOnResume().then((ok) => {
+        if (!ok && isHostDisconnected()) {
+          void maybeRecoverDisconnectedHost({ allowDelayedRetry: true });
+        }
+      });
     } else if (canAttemptOnlineHealthProbe() && now() - lastOnlineHealthProbeAt >= FOCUS_LOOPBACK_PROBE_COOLDOWN_MS) {
       void probeOnlineHealth();
     } else if (isHostDisconnected()) {
@@ -27138,6 +29404,12 @@ async function start(options, win, doc, release) {
     if (disposed) return;
     if (canAttemptOfflineReconnect(false)) {
       void probeOfflineRecovery({ resetBackoff: true });
+    } else if (shouldReconcileTurnOnResume()) {
+      void maybeReconcileTurnOnResume().then((ok) => {
+        if (!ok && isHostDisconnected()) {
+          void maybeRecoverDisconnectedHost({ allowDelayedRetry: true, force: true });
+        }
+      });
     } else if (isHostDisconnected()) {
       void maybeRecoverDisconnectedHost({ allowDelayedRetry: true, force: true });
     }
@@ -27145,6 +29417,9 @@ async function start(options, win, doc, release) {
   const onVisibilityChange = () => {
     if (disposed) return;
     if (isDocumentHidden()) {
+      if (unreconciledTurnPending || view.working || inFlightTurns.size > 0) {
+        backgroundedDuringTurnOrWork = true;
+      }
       clearOfflineReconnectTimer();
       clearOnlineHealthTimer();
       clearHostRecoveryTimer();
@@ -27153,6 +29428,12 @@ async function start(options, win, doc, release) {
     statusBar.repaintCacheFreshness(now());
     if (canAttemptOfflineReconnect(false)) {
       void probeOfflineRecovery({ resetBackoff: true });
+    } else if (shouldReconcileTurnOnResume()) {
+      void maybeReconcileTurnOnResume().then((ok) => {
+        if (!ok && isHostDisconnected()) {
+          void maybeRecoverDisconnectedHost({ allowDelayedRetry: true });
+        }
+      });
     } else if (canAttemptOnlineHealthProbe() && now() - lastOnlineHealthProbeAt >= FOCUS_LOOPBACK_PROBE_COOLDOWN_MS) {
       void probeOnlineHealth();
     } else {

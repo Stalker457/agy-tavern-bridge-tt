@@ -2,7 +2,7 @@
 
 本仓库为 [antigravity-tavern-plugin](https://github.com/Stalker457/antigravity-tavern-plugin) 的 **TauriTavern（TT 酒馆）前端扩展**专用分发仓库（自动同步构建产物，仅含静态前端扩展文件）。
 
-- 当前版本：`v0.0.8`
+- 当前版本：`v0.0.9`
 - 适用平台：TauriTavern（Android / iOS / Windows / macOS / Linux）
 
 ## 安装方式
